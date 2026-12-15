@@ -134,6 +134,13 @@ parameters:
                 - src/Server/Methods/X402ListResources.php
                 - src/Server/Methods/X402ListPrompts.php
             reportUnmatched: false
+        # laravel/mcp 1.4 moved this method to ResourceInvoker. The call is live on
+        # the older minors only.
+        -
+            message: '#^Call to an undefined method X402\\Laravel\\Mcp\\Server\\Methods\\X402ReadResource\:\:invokeResource\(\)\.$#'
+            identifier: method.notFound
+            path: src/Server/Methods/X402ReadResource.php
+            reportUnmatched: false
         # laravel/mcp 1.0 widened `Server::$tools` to allow ToolSearch groups
         # (`array<int|string, Tool|class-string<Tool>|array<...>>`). Test
         # servers declare the narrow list shape, which is correct for every

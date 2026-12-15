@@ -12,6 +12,7 @@ use Laravel\Mcp\ResponseFactory;
 use Laravel\Mcp\Server\Contracts\Errable;
 use Laravel\Mcp\Server\Methods\ReadResource;
 use Laravel\Mcp\Server\Resource;
+use Laravel\Mcp\Server\ResourceInvoker;
 use Laravel\Mcp\Server\ServerContext;
 use Laravel\Mcp\Transport\JsonRpcRequest;
 use Laravel\Mcp\Transport\JsonRpcResponse;
@@ -44,10 +45,10 @@ use X402\Replay\NonceStoreContract;
  * challenge for a paid resource becomes a JSON-RPC protocol-level
  * `-32603`, not the spec-mandated tool-result-with-isError envelope.
  *
- * **Resource invocation:** `runResourceWithReceipt` delegates to
- * `parent::invokeResource($resource, $uri)` rather than reimplementing
+ * **Resource invocation:** `runResourceWithReceipt` delegates to the
+ * vendor helper (see `invokeThroughVendor`) rather than reimplementing
  * the call as a bare `Container::call([$resource, 'handle'])`. The
- * parent helper seeds `Laravel\Mcp\Request` with the concrete URI,
+ * vendor helper seeds `Laravel\Mcp\Request` with the concrete URI,
  * merges `HasUriTemplate` variables into the request, and installs
  * `mcp.library_scripts` for `AppResource`s; reimplementing would
  * silently break templated and app-resource handlers under x402 gating.
@@ -105,7 +106,7 @@ final class X402ReadResource extends ReadResource implements Errable
      */
     private function runResourceWithReceipt(JsonRpcRequest $request, Resource $resource, string $uri, SettleResult $settle): Generator|JsonRpcResponse
     {
-        // Delegate to the parent's helper so HasUriTemplate variables are
+        // Delegate to the vendor's helper so HasUriTemplate variables are
         // merged into Laravel\Mcp\Request, AppResource library scripts are
         // installed, and the URI is bound on the request — none of that
         // happens with a bare `Container::call([$resource, 'handle'])`.
@@ -115,7 +116,7 @@ final class X402ReadResource extends ReadResource implements Errable
         // are not caught (unlike the tool path) — they propagate to
         // Server::handle and become a JSON-RPC -32603. Same invariant the
         // parent ReadResource ships.
-        $response = $this->invokeForReceipt(fn (): mixed => $this->invokeResource($resource, $uri));
+        $response = $this->invokeForReceipt(fn (): mixed => $this->invokeThroughVendor($resource, $uri));
 
         $receipt = $this->buildReceipt($settle);
 
@@ -145,5 +146,18 @@ final class X402ReadResource extends ReadResource implements Errable
         $factory->withMeta(self::META_RESPONSE_KEY, $receipt);
 
         return $this->toJsonRpcResponse($request, $factory, $this->serializable($resource, $uri));
+    }
+
+    /**
+     * laravel/mcp 1.4.0 moved `ReadResource::invokeResource()` to
+     * `ResourceInvoker::invoke()`.
+     */
+    private function invokeThroughVendor(Resource $resource, string $uri): mixed
+    {
+        if (class_exists(ResourceInvoker::class)) {
+            return (new ResourceInvoker())->invoke($resource, $uri);
+        }
+
+        return $this->invokeResource($resource, $uri);
     }
 }
