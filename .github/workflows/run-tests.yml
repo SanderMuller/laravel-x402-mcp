@@ -87,7 +87,12 @@ jobs:
           echo "::add-matcher::${{ runner.tool_cache }}/php.json"
           echo "::add-matcher::${{ runner.tool_cache }}/phpunit.json"
 
+      # Composer refuses a laravel/mcp version with a known security advisory, so
+      # the older versions need this. Projects that already have one still get
+      # this package.
       - name: Install dependencies
+        env:
+          COMPOSER_NO_SECURITY_BLOCKING: ${{ matrix.mcp != '^1.0' && '1' || '0' }}
         run: |
           composer require "laravel/framework:${{ matrix.laravel }}" "orchestra/testbench:${{ matrix.testbench }}" "laravel/mcp:${{ matrix.mcp }}" --no-interaction --no-update
           composer update --${{ matrix.stability }} --prefer-dist --no-interaction
