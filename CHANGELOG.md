@@ -25,7 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Fixed
 
-- Fixed a security problem: somebody could copy a settled payment from the blockchain and get the cached result of the buyer without paying, if they sent the same call with the same arguments. Affects every server with paid tools, resources or prompts on 0.2.0 to 0.4.1. There is no fix for 0.4.x, so upgrade to 0.5.0. Agents must now send the `extensions` of the 402 back to get a result a second time.
+- Fixed a security problem: somebody could copy a settled payment from the blockchain and get the cached result of the buyer without paying, if they sent the same call with the same arguments. Affects every server with paid tools, resources or prompts on 0.2.0 to 0.4.1. There is no fix for 0.4.x, so upgrade to 0.5.0. Agents must now send the `extensions` of the 402 back to get a result a second time. See [GHSA-94f4-6wm5-hchg](https://github.com/SanderMuller/laravel-x402-mcp/security/advisories/GHSA-94f4-6wm5-hchg).
 - Fixed a retry after the payment expired asking for a new payment instead of returning the cached result.
 - Fixed a failed transaction asking for a new payment when the buyer may have been charged.
 
