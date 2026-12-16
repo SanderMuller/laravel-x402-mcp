@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use Carbon\CarbonImmutable;
 use Illuminate\Auth\Access\AuthorizationException;
 use Laravel\Mcp\Exceptions\JsonRpcException;
 use Laravel\Mcp\Response;
@@ -399,3 +400,20 @@ it('accepts the offer in another letter case', function (string $method): void {
 
     expect($facilitator->events)->toBe(['verify', 'settle']);
 })->with('gated methods');
+
+it('replays the same JSON for a result with objects', function (): void {
+    $payment = buildPaymentMeta('0x000000000000000000000000000000000000beef');
+    $script = static fn (): ResponseFactory => Response::structured([
+        'empty' => (object) [],
+        'list' => [],
+        'keys' => (object) ['0' => 'a', '1' => 'b'],
+        'nested' => [(object) ['date' => CarbonImmutable::parse('2026-01-01')]],
+        'price' => 1.0,
+    ]);
+
+    $first = callScripted('tools/call', $script, new LoggingFacilitator(), $payment);
+    $second = callScripted('tools/call', $script, new LoggingFacilitator(), $payment);
+
+    expect(json_encode(finalFrame($second)))->toBe(json_encode(finalFrame($first)))
+        ->toContain('"empty":{}', '"list":[]', '"keys":{"0":"a","1":"b"}');
+});

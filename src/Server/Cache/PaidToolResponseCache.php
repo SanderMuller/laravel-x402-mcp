@@ -7,6 +7,7 @@ namespace X402\Laravel\Mcp\Server\Cache;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
 use Psr\SimpleCache\CacheInterface;
+use stdClass;
 use Throwable;
 use X402\Protocol\PaymentSignature;
 use X402\Server\IdempotencyKeyBuilder;
@@ -38,7 +39,8 @@ use X402\Support\JsonReader;
  * **Cache value shape.** A `JsonRpcResponse` content array (the same
  * structure produced by `JsonRpcResponse::toArray()`), minus the
  * `id` — the new retry will carry a different `id` and the caller
- * rebinds it on replay.
+ * rebinds it on replay. It is stored as JSON, because a result can hold
+ * objects and the cache does not restore those.
  *
  * **Out of scope for v1.**
  *   - 402 challenges are not cached — retries must reprompt.
@@ -100,16 +102,14 @@ final readonly class PaidToolResponseCache
             return null;
         }
 
-        if (! is_array($cached)) {
+        $snapshot = is_string($cached) ? $this->toArrays(json_decode($cached)) : null;
+
+        if (! is_array($snapshot) || ! $this->isValidSnapshot($snapshot)) {
             return null;
         }
 
-        if (! $this->isValidSnapshot($cached)) {
-            return null;
-        }
-
-        /** @var array<string, mixed> $cached */
-        return $cached;
+        /** @var array<string, mixed> $snapshot */
+        return $snapshot;
     }
 
     /**
@@ -141,7 +141,7 @@ final readonly class PaidToolResponseCache
         $context = $this->logContext($scope, $signature, $key);
 
         try {
-            $ok = $this->cache->set($key, $resultPayload, $this->ttl);
+            $ok = $this->cache->set($key, json_encode($resultPayload, JSON_THROW_ON_ERROR), $this->ttl);
         } catch (Throwable $throwable) {
             $this->logger->warning(
                 'x402-mcp: paid-response cache write threw — idempotent retry disabled for this request',
@@ -197,6 +197,25 @@ final readonly class PaidToolResponseCache
             'method' => $scope->segments[0] ?? null,
             'network' => $signature->network,
         ];
+    }
+
+    /**
+     * An object that would become a list stays an object. The replay would
+     * otherwise send `[]` where the first answer had `{}`.
+     */
+    private function toArrays(mixed $value): mixed
+    {
+        if (is_array($value)) {
+            return array_map($this->toArrays(...), $value);
+        }
+
+        if (! $value instanceof stdClass) {
+            return $value;
+        }
+
+        $fields = array_map($this->toArrays(...), (array) $value);
+
+        return array_is_list($fields) ? (object) $fields : $fields;
     }
 
     /**

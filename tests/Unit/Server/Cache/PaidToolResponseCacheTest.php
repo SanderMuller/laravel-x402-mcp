@@ -181,7 +181,7 @@ it('falls through on a malformed cached snapshot (poisoned cache resilience)', f
     // Pre-poison the cache at the legitimate key with a non-snapshot value.
     $cache->store($scope, $sig, ['result' => ['ok' => true]]);
     foreach (array_keys($store->store) as $key) {
-        $store->store[$key] = ['this is not a valid snapshot'];
+        $store->store[$key] = '["this is not a valid snapshot"]';
     }
 
     expect($cache->lookup($scope, $sig))->toBeNull();
