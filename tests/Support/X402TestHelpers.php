@@ -68,7 +68,7 @@ if (! function_exists('buildPaymentMeta')) {
      *
      * @return array<string, mixed>
      */
-    function buildPaymentMeta(string $payTo): array
+    function buildPaymentMeta(string $payTo, string $value = '10000'): array
     {
         return [
             'x402Version' => 2,
@@ -79,7 +79,7 @@ if (! function_exists('buildPaymentMeta')) {
                 'authorization' => [
                     'from' => '0xfrom',
                     'to' => $payTo,
-                    'value' => '10000',
+                    'value' => $value,
                     'validAfter' => Date::now()->getTimestamp() - 10,
                     'validBefore' => Date::now()->getTimestamp() + 60,
                     'nonce' => '0x' . bin2hex(random_bytes(32)),

@@ -85,7 +85,7 @@ beforeEach(function (): void {
 /**
  * @return array<string, mixed>
  */
-function roundtripPaymentMeta(): array
+function roundtripPaymentMeta(string $value = '10000'): array
 {
     return [
         'x402Version' => 2,
@@ -96,7 +96,7 @@ function roundtripPaymentMeta(): array
             'authorization' => [
                 'from' => '0xfrom',
                 'to' => '0x000000000000000000000000000000000000beef',
-                'value' => '10000',
+                'value' => $value,
                 'validAfter' => Date::now()->getTimestamp() - 10,
                 'validBefore' => Date::now()->getTimestamp() + 60,
                 'nonce' => '0x' . bin2hex(random_bytes(32)),
@@ -268,7 +268,7 @@ it('settles a paid resource via the bound facilitator and returns the receipt un
         'params' => [
             'uri' => 'mcp://roundtrip/paid-resource',
             '_meta' => [
-                'x402/payment' => roundtripPaymentMeta(),
+                'x402/payment' => roundtripPaymentMeta('20000'),
             ],
         ],
     ]);
@@ -342,7 +342,7 @@ it('settles a paid prompt via the bound facilitator and returns the receipt unde
             'name' => 'roundtrip-paid-prompt',
             'arguments' => (object) [],
             '_meta' => [
-                'x402/payment' => roundtripPaymentMeta(),
+                'x402/payment' => roundtripPaymentMeta('30000'),
             ],
         ],
     ]);

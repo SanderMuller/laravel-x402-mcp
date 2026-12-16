@@ -276,7 +276,7 @@ it('preserves HasUriTemplate variable binding under x402 gating — uses parent:
     // body would not contain the id.
     $concreteUri = 'mcp://test/paid-42';
     $rpcRequest = makeReadResourceRequest($concreteUri, [
-        '_meta' => ['x402/payment' => buildPaymentMeta('0x000000000000000000000000000000000000beef')],
+        '_meta' => ['x402/payment' => buildPaymentMeta('0x000000000000000000000000000000000000beef', '50000')],
     ]);
 
     $response = makeReadResource()->handle(

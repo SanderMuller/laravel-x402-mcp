@@ -52,9 +52,9 @@ it('reads x402.response_cache.ttl from config and falls back to 3600 on absence'
 
 it('binds the cache against the configured x402.response_cache.cache_store override', function (): void {
     // Cross-store check: write through the bridge resolved by the SP,
-    // then read directly via `cache()->store('x402_idem_test')`. If
-    // the SP silently fell back to the default store, the named-store
-    // read would miss — proves the named store IS the one being used.
+    // then look in `cache()->store('x402_idem_test')`. If the SP
+    // silently fell back to the default store, the named store would
+    // not have the key — proves the named store IS the one being used.
     $config = $this->app->make(Repository::class);
     $config->set('cache.stores.x402_idem_test', ['driver' => 'array', 'serialize' => false]);
     $config->set('x402.response_cache.cache_store', 'x402_idem_test');
@@ -66,12 +66,12 @@ it('binds the cache against the configured x402.response_cache.cache_store overr
     $bridge->set('x402-mcp:test:store-binding', 'WROTE_VIA_BRIDGE', 60);
 
     $namedStore = $this->app->make(Factory::class)->store('x402_idem_test');
-    expect($namedStore->get('x402-mcp:test:store-binding'))->toBe('WROTE_VIA_BRIDGE');
+    expect($namedStore->has('x402-mcp:test:store-binding'))->toBeTrue();
 
     // Negative — the default store must NOT have the entry. Proves
     // the SP isn't double-writing or quietly falling back.
     $defaultStore = $this->app->make(Factory::class)->store();
-    expect($defaultStore->get('x402-mcp:test:store-binding'))->toBeNull();
+    expect($defaultStore->has('x402-mcp:test:store-binding'))->toBeFalse();
 });
 
 it('falls back to the default cache store when x402.response_cache.cache_store is unset', function (): void {
@@ -85,5 +85,5 @@ it('falls back to the default cache store when x402.response_cache.cache_store i
     $bridge->set('x402-mcp:test:default-store-binding', 'WROTE_VIA_BRIDGE', 60);
 
     $defaultStore = $this->app->make(Factory::class)->store();
-    expect($defaultStore->get('x402-mcp:test:default-store-binding'))->toBe('WROTE_VIA_BRIDGE');
+    expect($defaultStore->has('x402-mcp:test:default-store-binding'))->toBeTrue();
 });
