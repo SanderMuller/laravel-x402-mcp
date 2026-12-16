@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use Carbon\CarbonImmutable;
 use Illuminate\Auth\Access\AuthorizationException;
+use Illuminate\Support\Facades\Exceptions;
 use Laravel\Mcp\Exceptions\JsonRpcException;
 use Laravel\Mcp\Response;
 use Laravel\Mcp\ResponseFactory;
@@ -91,10 +92,9 @@ final class LoggingFacilitator implements FacilitatorClient
     /** Replaces the normal answer to a settle call. */
     public ?SettleResult $settlement = null;
 
-    public function __construct(
-        private readonly bool $settles = true,
-        private readonly ?Throwable $settleThrows = null,
-    ) {}
+    public ?Throwable $settleThrows = null;
+
+    public function __construct(private readonly bool $settles = true) {}
 
     public function verify(PaymentSignature $signature, PaymentRequired $challenge): VerifyResult
     {
@@ -329,20 +329,21 @@ it('keeps the content back when the payment does not settle', function (string $
         ->and(json_encode($frame))->not->toContain('x402/payment-response');
 })->with('gated methods')->with('paid answers');
 
-it('closes a stream with a protocol error when the facilitator gives no answer', function (string $method): void {
+it('closes a stream with a protocol error when its answer cannot be encoded', function (string $method): void {
     config()->set('app.debug', false);
 
-    $facilitator = new LoggingFacilitator(settleThrows: new FacilitatorException('facilitator is down'));
+    $facilitator = new LoggingFacilitator();
 
     $frame = finalFrame(callScripted($method, static function (): Generator {
-        yield Response::text('paid content');
+        yield Response::text("\xB1\x31");
     }, $facilitator));
 
-    expect($frame)->toBe([
-        'jsonrpc' => '2.0',
-        'id' => 1,
-        'error' => ['code' => -32603, 'message' => 'An internal server error occurred.'],
-    ]);
+    expect($facilitator->events)->toBe(['verify'])
+        ->and($frame)->toBe([
+            'jsonrpc' => '2.0',
+            'id' => 1,
+            'error' => ['code' => -32603, 'message' => 'An internal server error occurred.'],
+        ]);
 })->with('gated methods');
 
 it('refuses a payment whose call failed and accepts a new one', function (string $method): void {
@@ -536,6 +537,86 @@ it('stays pending when the facilitator refuses the second attempt for another re
     callScripted($method, $script, $facilitator, $payment);
 
     $facilitator->settlement = new SettleResult(false, '', 'eip155:8453', '0xpayer', 'nonce_already_used');
+
+    expect(finalFrame(callScripted($method, $script, $facilitator, $payment)))
+        ->toHaveKey('result.structuredContent.status', 'pending')
+        ->toHaveKey('result.structuredContent.transaction', '0xpendingtx');
+})->with('gated methods');
+
+it('asks for the same payment again when the facilitator gives no answer', function (string $method, Closure $script): void {
+    Exceptions::fake();
+
+    $facilitator = new LoggingFacilitator();
+    $facilitator->settleThrows = new FacilitatorException('facilitator is down');
+
+    $frame = finalFrame(callScripted($method, $script, $facilitator));
+
+    expect($frame)->toHaveKey('result.isError', true)
+        ->toHaveKey('result.structuredContent.status', 'pending')
+        ->and(json_encode($frame))->toContain('Send the same payment again')
+        ->not->toContain('accepts')
+        ->not->toContain('paid content')
+        ->not->toContain('facilitator is down');
+
+    Exceptions::assertReported(FacilitatorException::class);
+})->with('gated methods')->with('paid answers');
+
+it('delivers the first answer when the facilitator answers again', function (string $method): void {
+    $runs = 0;
+    $script = static function () use (&$runs): Response {
+        $runs++;
+
+        return Response::text('paid content');
+    };
+    $facilitator = new LoggingFacilitator();
+    $nonces = new InMemoryNonceStore();
+    $payment = buildPaymentMeta('0x000000000000000000000000000000000000beef');
+
+    $facilitator->settleThrows = new FacilitatorException('facilitator is down');
+    callScripted($method, $script, $facilitator, $payment, $nonces);
+    $stillDown = finalFrame(callScripted($method, $script, $facilitator, $payment, $nonces));
+
+    $facilitator->settleThrows = null;
+    $settled = finalFrame(callScripted($method, $script, $facilitator, $payment, $nonces));
+    $retry = finalFrame(callScripted($method, $script, $facilitator, $payment, $nonces));
+
+    expect($stillDown)->toHaveKey('result.structuredContent.status', 'pending')
+        ->and($settled)->toHaveKey('result._meta', ['x402/payment-response' => expectedReceipt()])
+        ->and(json_encode($settled))->toContain('paid content')
+        ->and($retry)->toBe($settled)
+        ->and($runs)->toBe(1)
+        ->and($facilitator->events)->toBe(['verify', 'settle', 'settle', 'settle']);
+})->with('gated methods');
+
+it('does not ask for a new payment when the facilitator refuses one that it did not answer before', function (string $method): void {
+    $facilitator = new LoggingFacilitator();
+    $payment = buildPaymentMeta('0x000000000000000000000000000000000000beef');
+    $script = static fn (): Response => Response::text('paid content');
+
+    $facilitator->settleThrows = new FacilitatorException('facilitator is down');
+    callScripted($method, $script, $facilitator, $payment);
+
+    // The first attempt can have emptied the wallet.
+    $facilitator->settleThrows = null;
+    $facilitator->settlement = new SettleResult(false, '', 'eip155:8453', '0xpayer', 'insufficient_funds');
+
+    $frame = finalFrame(callScripted($method, $script, $facilitator, $payment));
+
+    expect($frame)->toHaveKey('result.structuredContent.status', 'unknown')
+        ->toHaveKey('result.structuredContent.error', 'insufficient_funds')
+        ->and(json_encode($frame))->not->toContain('accepts')
+        ->and(json_encode($frame))->not->toContain('paid content');
+})->with('gated methods');
+
+it('keeps the pending transaction when the facilitator gives no answer later', function (string $method): void {
+    $facilitator = new LoggingFacilitator();
+    $payment = buildPaymentMeta('0x000000000000000000000000000000000000beef');
+    $script = static fn (): Response => Response::text('paid content');
+
+    $facilitator->settlement = pendingSettlement();
+    callScripted($method, $script, $facilitator, $payment);
+
+    $facilitator->settleThrows = new FacilitatorException('facilitator is down');
 
     expect(finalFrame(callScripted($method, $script, $facilitator, $payment)))
         ->toHaveKey('result.structuredContent.status', 'pending')

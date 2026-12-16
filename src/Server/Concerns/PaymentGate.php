@@ -83,7 +83,8 @@ trait PaymentGate
      *      of that payment on chain.
      *   4. **Snapshot shape is `['result' => $resultPayload]`**, plus the
      *      last known receipt under `settlement` for a payment that was
-     *      pending. `PaidToolResponseCache::isValidSnapshot` rejects
+     *      pending. That receipt is empty when the facilitator gave no
+     *      answer. `PaidToolResponseCache::isValidSnapshot` rejects
      *      anything without a result.
      *
      * Target resolution stays in the handler — only `X402CallTool` has a
@@ -232,6 +233,7 @@ trait PaymentGate
      *
      * @param  array<string, mixed>  $result  The answer of the handler.
      * @param  SettleResult|null  $earlier  Set when the agent sent a pending payment again.
+     * @param  bool  $isAnswerLost  Whether an earlier attempt got no answer, so the buyer may have been charged by it.
      * @return array<string, mixed>
      */
     private function settle(
@@ -240,8 +242,15 @@ trait PaymentGate
         PaymentSignature $signature,
         PaymentRequired $challenge,
         ?SettleResult $earlier = null,
+        bool $isAnswerLost = false,
     ): array {
-        $settle = $this->facilitator->settle(RetryToken::strip($signature), $challenge);
+        try {
+            $settle = $this->facilitator->settle(RetryToken::strip($signature), $challenge);
+        } catch (Throwable $throwable) {
+            report($throwable);
+
+            return $this->awaitSettlement($result, $scope, $signature, $earlier);
+        }
 
         // A facilitator can refuse the second attempt, for example because the
         // nonce is used. The transaction of the first one can still confirm.
@@ -250,16 +259,13 @@ trait PaymentGate
         }
 
         if ($settle->isPending()) {
-            $receipt = $this->pendingReceipt($settle);
-            $this->responseCache->store($scope, $signature, ['result' => $result, 'settlement' => $receipt]);
-
-            return ($this->paymentRequiredSerializable())($this->pendingFactory($receipt));
+            return $this->awaitSettlement($result, $scope, $signature, $settle);
         }
 
         if (! $settle->success) {
             $reason = $settle->errorReason ?? ErrorReason::UnexpectedSettleError->value;
 
-            return ($this->paymentRequiredSerializable())($settle->mayHaveCharged()
+            return ($this->paymentRequiredSerializable())($isAnswerLost || $settle->mayHaveCharged()
                 ? $this->chargeUnknownFactory($reason, $signature, $settle->transaction)
                 : $this->paymentRequiredFactory($challenge, $reason));
         }
@@ -278,8 +284,23 @@ trait PaymentGate
     }
 
     /**
-     * The agent sent a payment again that was pending. Deliver the answer of
-     * the first call once the payment is settled. The handler does not run
+     * Keep the answer, and ask the agent to send the same payment again.
+     *
+     * @param  array<string, mixed>  $result  The answer of the handler.
+     * @param  SettleResult|null  $pending  Null when the facilitator gave no answer, so no transaction is known.
+     * @return array<string, mixed>
+     */
+    private function awaitSettlement(array $result, CacheScope $scope, PaymentSignature $signature, ?SettleResult $pending): array
+    {
+        $receipt = $pending instanceof SettleResult ? $this->pendingReceipt($pending) : [];
+        $this->responseCache->store($scope, $signature, ['result' => $result, 'settlement' => $receipt]);
+
+        return ($this->paymentRequiredSerializable())($this->pendingFactory($receipt));
+    }
+
+    /**
+     * The agent sent a payment again whose outcome was open. Deliver the answer
+     * of the first call once the payment is settled. The handler does not run
      * again: it could fail now, after the charge.
      *
      * @param  array<string, mixed>  $snapshot
@@ -291,18 +312,24 @@ trait PaymentGate
         PaymentSignature $signature,
         PaymentRequired $challenge,
     ): JsonRpcResponse {
-        $result = JsonReader::arrayOrEmpty($snapshot, 'result');
         $receipt = JsonReader::arrayOrEmpty($snapshot, 'settlement');
         $tracker = JsonReader::stringOrNull($receipt, 'tracker') ?? '';
 
-        if ($tracker !== '') {
-            $result = $this->settle($result, $scope, $signature, $challenge, SettleResult::pending(
-                tracker: $tracker,
-                network: JsonReader::stringOrNull($receipt, 'network') ?? '',
-                payer: JsonReader::stringOrNull($receipt, 'payer') ?? '',
-                transaction: JsonReader::stringOrNull($receipt, 'transaction') ?? '',
-            ));
-        }
+        $earlier = $tracker === '' ? null : SettleResult::pending(
+            tracker: $tracker,
+            network: JsonReader::stringOrNull($receipt, 'network') ?? '',
+            payer: JsonReader::stringOrNull($receipt, 'payer') ?? '',
+            transaction: JsonReader::stringOrNull($receipt, 'transaction') ?? '',
+        );
+
+        $result = $this->settle(
+            JsonReader::arrayOrEmpty($snapshot, 'result'),
+            $scope,
+            $signature,
+            $challenge,
+            $earlier,
+            isAnswerLost: ! $earlier instanceof SettleResult,
+        );
 
         if ($this->isSettled) {
             $this->responseCache->store($scope, $signature, RetryToken::from($signature) === null
@@ -335,8 +362,8 @@ trait PaymentGate
 
     /**
      * Once a stream has started, the server no longer turns an exception into
-     * an answer. Settlement runs inside the stream, so a facilitator that does
-     * not answer would end it without a terminal frame.
+     * an answer. The answer is encoded inside the stream, so one that does not
+     * encode would end it without a terminal frame.
      *
      * @param  Generator<mixed, JsonRpcResponse>  $frames
      * @return Generator<mixed, JsonRpcResponse>
@@ -463,13 +490,16 @@ trait PaymentGate
     }
 
     /**
-     * @param  array<string, mixed>  $receipt
+     * @param  array<string, mixed>  $receipt  Empty when the facilitator gave no answer.
      */
     private function pendingFactory(array $receipt): ResponseFactory
     {
         return $this->noticeFactory([
             'status' => 'pending',
-            'message' => 'The payment is sent but not confirmed yet. Send the same payment again to get the result. Do not sign a new one.',
+            'message' => sprintf(
+                '%s Send the same payment again to get the result. Do not sign a new one.',
+                $receipt === [] ? 'It is not known yet whether the payment went through.' : 'The payment is sent but not confirmed yet.',
+            ),
             ...array_intersect_key($receipt, ['tracker' => true, 'transaction' => true]),
         ], $receipt);
     }

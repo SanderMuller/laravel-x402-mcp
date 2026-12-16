@@ -42,8 +42,8 @@ use X402\Support\JsonReader;
  * `id` — the new retry will carry a different `id` and the caller
  * rebinds it on replay. It is stored as JSON, because a result can hold
  * objects and the cache does not restore those. The answer to a payment
- * that is still pending is also kept here, until the agent sends that
- * payment again.
+ * that is pending, or that the facilitator did not answer, is also kept
+ * here until the agent sends that payment again.
  *
  * **Out of scope for v1.**
  *   - 402 challenges are not cached — retries must reprompt.

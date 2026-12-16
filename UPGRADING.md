@@ -37,7 +37,7 @@ An agent that sees `accepts` can pay again by itself. These answers have `isErro
 
 | `status` | Meaning | What the agent must do |
 |---|---|---|
-| `pending` | The transaction is sent but not confirmed | Send the same payment again, with the same arguments |
+| `pending` | The transaction is sent but not confirmed, or the facilitator gave no answer | Send the same payment again, with the same arguments |
 | `delivered` | The payment is settled and its result was sent | Nothing. The result cannot be sent again |
 | `unknown` | The buyer may have been charged. `error` has the reason, such as `replay_attempt` | Check the payment on chain before it pays again |
 
