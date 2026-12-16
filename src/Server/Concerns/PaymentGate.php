@@ -20,9 +20,11 @@ use X402\Facilitator\SettleResult;
 use X402\Laravel\Mcp\Attributes\X402Price;
 use X402\Laravel\Mcp\Server\Cache\CacheScope;
 use X402\Protocol\PaymentRequired;
+use X402\Protocol\PaymentResponse;
 use X402\Protocol\PaymentSignature;
 use X402\Protocol\ResourceInfo;
 use X402\Schemes\Evm\ExactScheme;
+use X402\Support\JsonReader;
 
 /**
  * Shared payment-flow primitives used by all three method handlers
@@ -62,20 +64,24 @@ trait PaymentGate
 
     /**
      * Template method shared by all three handlers. Owns the post-resolve
-     * gate: shape-verify → cache lookup → guardReplay → verify → run →
-     * settle → cache store. Settlement itself is in `settleAfterSuccess`.
+     * gate: cache lookup → shape-verify → guardReplay → verify → run →
+     * settle → cache store. Settlement itself is in `settle`.
      *
      * Order is load-bearing:
      *   1. **Cache lookup precedes `guardReplay`.** A legitimate retry of a
      *      previously settled call must hit the cache before the nonce
-     *      store rejects the duplicate authorization.
+     *      store rejects the duplicate authorization. A payment that was
+     *      pending skips the other checks too: it passed them before its
+     *      transaction was sent, and can have expired since.
      *   2. **The handler runs before `settle`.** A failed call is not
      *      charged, and an unpaid answer does not leave the server.
      *   3. **Cache store skips `Generator` results and unsettled calls.**
      *      Streamed responses have no atomic snapshot; a failed call
      *      deserves a fresh handler run.
-     *   4. **Snapshot shape is `['result' => $resultPayload]` exactly.**
-     *      `PaidToolResponseCache::isValidSnapshot` rejects anything else.
+     *   4. **Snapshot shape is `['result' => $resultPayload]`**, plus the
+     *      last known receipt under `settlement` for a payment that was
+     *      pending. `PaidToolResponseCache::isValidSnapshot` rejects
+     *      anything without a result.
      *
      * Target resolution stays in the handler — only `X402CallTool` has a
      * null-target fallback path; resource and prompt handlers throw
@@ -118,8 +124,6 @@ trait PaymentGate
 
         try {
             $signature = PaymentSignature::fromArray($paymentMeta);
-            $this->guardOffer($signature, $challenge);
-            new ExactScheme()->verifyShape($signature, $challenge);
         } catch (InvalidPaymentException $invalidPaymentException) {
             return $this->paymentRequiredResult(
                 $request,
@@ -132,14 +136,21 @@ trait PaymentGate
         $scope = $scopeFor($target);
         $cached = $this->responseCache->lookup($scope, $signature);
 
-        if ($cached !== null) {
-            /** @var array<string, mixed> $resultPayload */
-            $resultPayload = $cached['result'];
-
-            return JsonRpcResponse::result($request->id, $resultPayload);
+        if (isset($cached['settlement'])) {
+            return $this->resumePending($request, $cached, $scope, $signature, $challenge);
         }
 
         try {
+            $this->guardOffer($signature, $challenge);
+            new ExactScheme()->verifyShape($signature, $challenge);
+
+            if ($cached !== null) {
+                /** @var array<string, mixed> $resultPayload */
+                $resultPayload = $cached['result'];
+
+                return JsonRpcResponse::result($request->id, $resultPayload);
+            }
+
             $this->guardReplay($signature);
         } catch (InvalidPaymentException $invalidPaymentException) {
             return $this->paymentRequiredResult(
@@ -161,7 +172,7 @@ trait PaymentGate
 
         $response = $runPrimitive(
             $target,
-            fn (callable $serializable): callable => $this->settleAfterSuccess($serializable, $signature, $challenge),
+            fn (callable $serializable): callable => $this->settleAfterSuccess($serializable, $scope, $signature, $challenge),
         );
 
         if ($response instanceof Generator) {
@@ -180,8 +191,7 @@ trait PaymentGate
     /**
      * Wrap a primitive's serializer so the payment settles between a
      * successful answer and its delivery. An error answer stays as it is and
-     * is not charged. A refused settlement replaces the answer with the 402
-     * envelope, so unpaid content does not go out.
+     * is not charged.
      *
      * One wrapper serves both paths: `toJsonRpcResponse` calls the serializer
      * once, and `toJsonRpcStreamedResponse` calls it once, for the terminal
@@ -192,10 +202,11 @@ trait PaymentGate
      */
     private function settleAfterSuccess(
         callable $serializable,
+        CacheScope $scope,
         PaymentSignature $signature,
         PaymentRequired $challenge,
     ): callable {
-        return function (ResponseFactory $factory) use ($serializable, $signature, $challenge): array {
+        return function (ResponseFactory $factory) use ($serializable, $scope, $signature, $challenge): array {
             $result = $serializable($factory);
 
             if ($factory->responses()->contains(static fn (Response $response): bool => $response->isError())) {
@@ -206,27 +217,92 @@ trait PaymentGate
             // let it throw here, before the charge.
             json_encode($result, JSON_THROW_ON_ERROR);
 
-            $settle = $this->facilitator->settle($signature, $challenge);
-
-            if (! $settle->success) {
-                return ($this->paymentRequiredSerializable())($this->paymentRequiredFactory(
-                    $challenge,
-                    $settle->errorReason ?? ErrorReason::UnexpectedSettleError->value,
-                ));
-            }
-
-            $this->isSettled = true;
-
-            $meta = $result['_meta'] ?? [];
-
-            return [
-                ...$result,
-                '_meta' => [
-                    ...(is_array($meta) ? $meta : []),
-                    self::META_RESPONSE_KEY => $this->buildReceipt($settle),
-                ],
-            ];
+            return $this->settle($result, $scope, $signature, $challenge);
         };
+    }
+
+    /**
+     * Settle, and return the result for the agent: the answer with a receipt,
+     * or an envelope without the answer, so unpaid content does not go out.
+     *
+     * @param  array<string, mixed>  $result  The answer of the handler.
+     * @param  SettleResult|null  $earlier  Set when the agent sent a pending payment again.
+     * @return array<string, mixed>
+     */
+    private function settle(
+        array $result,
+        CacheScope $scope,
+        PaymentSignature $signature,
+        PaymentRequired $challenge,
+        ?SettleResult $earlier = null,
+    ): array {
+        $settle = $this->facilitator->settle($signature, $challenge);
+
+        // A facilitator can refuse the second attempt, for example because the
+        // nonce is used. The transaction of the first one can still confirm.
+        if ($earlier instanceof SettleResult && ! $settle->concludes($earlier)) {
+            $settle = $earlier;
+        }
+
+        if ($settle->isPending()) {
+            $receipt = $this->pendingReceipt($settle);
+            $this->responseCache->store($scope, $signature, ['result' => $result, 'settlement' => $receipt]);
+
+            return ($this->paymentRequiredSerializable())($this->pendingFactory($receipt));
+        }
+
+        if (! $settle->success) {
+            return ($this->paymentRequiredSerializable())($this->paymentRequiredFactory(
+                $challenge,
+                $settle->errorReason ?? ErrorReason::UnexpectedSettleError->value,
+            ));
+        }
+
+        $this->isSettled = true;
+
+        $meta = $result['_meta'] ?? [];
+
+        return [
+            ...$result,
+            '_meta' => [
+                ...(is_array($meta) ? $meta : []),
+                self::META_RESPONSE_KEY => $this->buildReceipt($settle),
+            ],
+        ];
+    }
+
+    /**
+     * The agent sent a payment again that was pending. Deliver the answer of
+     * the first call once the payment is settled. The handler does not run
+     * again: it could fail now, after the charge.
+     *
+     * @param  array<string, mixed>  $snapshot
+     */
+    private function resumePending(
+        JsonRpcRequest $request,
+        array $snapshot,
+        CacheScope $scope,
+        PaymentSignature $signature,
+        PaymentRequired $challenge,
+    ): JsonRpcResponse {
+        $result = JsonReader::arrayOrEmpty($snapshot, 'result');
+        $receipt = JsonReader::arrayOrEmpty($snapshot, 'settlement');
+        $tracker = JsonReader::stringOrNull($receipt, 'tracker') ?? '';
+
+        if ($tracker !== '') {
+            $result = $this->settle($result, $scope, $signature, $challenge, SettleResult::pending(
+                tracker: $tracker,
+                network: JsonReader::stringOrNull($receipt, 'network') ?? '',
+                payer: JsonReader::stringOrNull($receipt, 'payer') ?? '',
+                transaction: JsonReader::stringOrNull($receipt, 'transaction') ?? '',
+            ));
+        }
+
+        if ($this->isSettled) {
+            $this->responseCache->store($scope, $signature, ['result' => $result, 'settlement' => ['success' => true]]);
+        }
+
+        return JsonRpcResponse::result($request->id, $result);
     }
 
     /**
@@ -343,6 +419,42 @@ trait PaymentGate
         ];
     }
 
+    /**
+     * @return array<string, mixed>
+     */
+    private function pendingReceipt(SettleResult $settle): array
+    {
+        return new PaymentResponse(
+            success: false,
+            transaction: $settle->transaction,
+            network: $settle->network,
+            payer: $settle->payer,
+            tracker: $settle->tracker,
+            errorReason: $settle->errorReason,
+        )->toArray();
+    }
+
+    /**
+     * The answer while the transaction is sent but not confirmed. It must not
+     * look like a 402: a client answers `accepts` with a new payment, and the
+     * buyer would pay twice. `isError` keeps clients from reading it as the
+     * output of the tool.
+     *
+     * @param  array<string, mixed>  $receipt
+     */
+    private function pendingFactory(array $receipt): ResponseFactory
+    {
+        $payload = [
+            'status' => 'pending',
+            'message' => 'The payment is sent but not confirmed yet. Send the same payment again to get the result. Do not sign a new one.',
+            ...array_intersect_key($receipt, ['tracker' => true, 'transaction' => true]),
+        ];
+
+        return new ResponseFactory(Response::error(json_encode($payload, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES)))
+            ->withStructuredContent($payload)
+            ->withMeta(self::META_RESPONSE_KEY, $receipt);
+    }
+
     private function paymentRequiredResult(
         JsonRpcRequest $request,
         PaymentRequired $challenge,
@@ -422,7 +534,8 @@ trait PaymentGate
     }
 
     /**
-     * Serializable callback for the 402 challenge envelope. Emits
+     * Serializable callback for the 402 challenge envelope and the pending
+     * answer. Emits
      * `{isError, structuredContent, content[0].text}` regardless of
      * which primitive (Tool / Resource / Prompt) was invoked, so
      * agents see the same error shape across all three gated methods.

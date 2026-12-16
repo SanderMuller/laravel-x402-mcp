@@ -27,6 +27,7 @@ use X402\Laravel\Mcp\Server\ChallengeFactory;
 use X402\Laravel\Mcp\Server\Methods\X402CallTool;
 use X402\Laravel\Mcp\Server\Methods\X402GetPrompt;
 use X402\Laravel\Mcp\Server\Methods\X402ReadResource;
+use X402\Laravel\Mcp\Support\PaymentRequiredResult;
 use X402\Protocol\PaymentRequired;
 use X402\Protocol\PaymentSignature;
 use X402\Replay\InMemoryNonceStore;
@@ -84,6 +85,9 @@ final class LoggingFacilitator implements FacilitatorClient
     /** @var list<string> */
     public array $events = [];
 
+    /** Replaces the normal answer to a settle call. */
+    public ?SettleResult $settlement = null;
+
     public function __construct(
         private readonly bool $settles = true,
         private readonly ?Throwable $settleThrows = null,
@@ -104,7 +108,7 @@ final class LoggingFacilitator implements FacilitatorClient
             throw $this->settleThrows;
         }
 
-        return new SettleResult(
+        return $this->settlement ?? new SettleResult(
             $this->settles,
             $this->settles ? '0xtxhash' : '',
             $challenge->network,
@@ -186,7 +190,19 @@ function finalFrame(Generator|JsonRpcResponse $answer): array
     return array_last($frames)?->toArray() ?? throw new RuntimeException('The call gave no answer.');
 }
 
+function pendingSettlement(): SettleResult
+{
+    return SettleResult::pending('0xpendingtx', 'eip155:8453', '0xpayer', '0xpendingtx');
+}
+
 dataset('gated methods', ['tools/call', 'resources/read', 'prompts/get']);
+
+dataset('paid answers', [
+    'a normal answer' => [static fn (): Response => Response::text('paid content')],
+    'a stream' => [static function (): Generator {
+        yield Response::text('paid content');
+    }],
+]);
 
 dataset('failed calls', [
     'throws' => [static fn (): never => throw new RuntimeException('handler failed')],
@@ -300,12 +316,7 @@ it('keeps the content back when the payment does not settle', function (string $
         ->and($frame)->toHaveKey('result.structuredContent.error', 'insufficient_funds')
         ->and(json_encode($frame))->not->toContain('paid content')
         ->and(json_encode($frame))->not->toContain('x402/payment-response');
-})->with('gated methods')->with([
-    'a normal answer' => [static fn (): Response => Response::text('paid content')],
-    'a stream' => [static function (): Generator {
-        yield Response::text('paid content');
-    }],
-]);
+})->with('gated methods')->with('paid answers');
 
 it('closes a stream with a protocol error when the facilitator gives no answer', function (string $method): void {
     config()->set('app.debug', false);
@@ -417,3 +428,121 @@ it('replays the same JSON for a result with objects', function (): void {
     expect(json_encode(finalFrame($second)))->toBe(json_encode(finalFrame($first)))
         ->toContain('"empty":{}', '"list":[]', '"keys":{"0":"a","1":"b"}');
 });
+
+it('asks for the same payment again while the settlement is pending', function (string $method, Closure $script): void {
+    $facilitator = new LoggingFacilitator();
+    $facilitator->settlement = pendingSettlement();
+
+    $frame = finalFrame(callScripted($method, $script, $facilitator));
+
+    /** @var array<string, mixed> $result */
+    $result = $frame['result'];
+
+    expect($result)->toHaveKey('isError', true)
+        ->toHaveKey('structuredContent.status', 'pending')
+        ->toHaveKey('structuredContent.transaction', '0xpendingtx')
+        ->toHaveKey('_meta', ['x402/payment-response' => [
+            'success' => false,
+            'transaction' => '0xpendingtx',
+            'network' => 'eip155:8453',
+            'payer' => '0xpayer',
+            'tracker' => '0xpendingtx',
+            'errorReason' => 'settlement_pending',
+        ]])
+        ->and(PaymentRequiredResult::matches($result))->toBeFalse()
+        ->and(json_encode($frame))->not->toContain('accepts')
+        ->and(json_encode($frame))->not->toContain('paid content');
+})->with('gated methods')->with('paid answers');
+
+it('delivers the first answer when a pending payment settles', function (string $method): void {
+    $runs = 0;
+    $script = static function () use (&$runs): Response {
+        $runs++;
+
+        return Response::text('paid content');
+    };
+    $facilitator = new LoggingFacilitator();
+    $nonces = new InMemoryNonceStore();
+    $payment = buildPaymentMeta('0x000000000000000000000000000000000000beef');
+
+    $facilitator->settlement = pendingSettlement();
+    callScripted($method, $script, $facilitator, $payment, $nonces);
+    $stillPending = finalFrame(callScripted($method, $script, $facilitator, $payment, $nonces));
+
+    $facilitator->settlement = null;
+    $settled = finalFrame(callScripted($method, $script, $facilitator, $payment, $nonces));
+    $retry = finalFrame(callScripted($method, $script, $facilitator, $payment, $nonces));
+
+    expect($stillPending)->toHaveKey('result.structuredContent.status', 'pending')
+        ->and($settled)->toHaveKey('result._meta', ['x402/payment-response' => expectedReceipt()])
+        ->and(json_encode($settled))->toContain('paid content')
+        ->and($retry)->toBe($settled)
+        ->and($runs)->toBe(1)
+        ->and($facilitator->events)->toBe(['verify', 'settle', 'settle', 'settle']);
+})->with('gated methods');
+
+it('delivers a pending stream as one answer', function (string $method): void {
+    $script = static function (): Generator {
+        yield Response::notification('progress', ['percent' => 50]);
+
+        yield Response::text('paid content');
+    };
+    $facilitator = new LoggingFacilitator();
+    $payment = buildPaymentMeta('0x000000000000000000000000000000000000beef');
+
+    $facilitator->settlement = pendingSettlement();
+    finalFrame(callScripted($method, $script, $facilitator, $payment));
+
+    $facilitator->settlement = null;
+    $answer = callScripted($method, $script, $facilitator, $payment);
+
+    expect($answer)->toBeInstanceOf(JsonRpcResponse::class)
+        ->and(finalFrame($answer))->toHaveKey('result._meta', ['x402/payment-response' => expectedReceipt()])
+        ->and(json_encode(finalFrame($answer)))->toContain('paid content');
+})->with('gated methods');
+
+it('finishes a pending payment that expired in the meantime', function (string $method): void {
+    $facilitator = new LoggingFacilitator();
+    $payment = buildPaymentMeta('0x000000000000000000000000000000000000beef');
+    $script = static fn (): Response => Response::text('paid content');
+
+    $facilitator->settlement = pendingSettlement();
+    callScripted($method, $script, $facilitator, $payment);
+
+    $payment['payload']['authorization']['validBefore'] = 1;
+    $facilitator->settlement = null;
+    callScripted($method, $script, $facilitator, $payment);
+
+    expect(json_encode(finalFrame(callScripted($method, $script, $facilitator, $payment))))->toContain('paid content');
+})->with('gated methods');
+
+it('stays pending when the facilitator refuses the second attempt for another reason', function (string $method): void {
+    $facilitator = new LoggingFacilitator();
+    $payment = buildPaymentMeta('0x000000000000000000000000000000000000beef');
+    $script = static fn (): Response => Response::text('paid content');
+
+    $facilitator->settlement = pendingSettlement();
+    callScripted($method, $script, $facilitator, $payment);
+
+    $facilitator->settlement = new SettleResult(false, '', 'eip155:8453', '0xpayer', 'nonce_already_used');
+
+    expect(finalFrame(callScripted($method, $script, $facilitator, $payment)))
+        ->toHaveKey('result.structuredContent.status', 'pending')
+        ->toHaveKey('result.structuredContent.transaction', '0xpendingtx');
+})->with('gated methods');
+
+it('asks for a new payment when the pending transaction failed', function (string $method): void {
+    $facilitator = new LoggingFacilitator();
+    $payment = buildPaymentMeta('0x000000000000000000000000000000000000beef');
+    $script = static fn (): Response => Response::text('paid content');
+
+    $facilitator->settlement = pendingSettlement();
+    callScripted($method, $script, $facilitator, $payment);
+
+    $facilitator->settlement = new SettleResult(false, '0xpendingtx', 'eip155:8453', '0xpayer', 'invalid_transaction_state');
+    $frame = finalFrame(callScripted($method, $script, $facilitator, $payment));
+
+    expect($frame)->toHaveKey('result.structuredContent.error', 'invalid_transaction_state')
+        ->toHaveKey('result.structuredContent.accepts')
+        ->and(json_encode($frame))->not->toContain('paid content');
+})->with('gated methods');

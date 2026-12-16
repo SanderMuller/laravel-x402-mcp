@@ -128,6 +128,7 @@ Validation and authorization failures carry their own message. Any other excepti
 
 - **Retry after a failed call.** The server accepts each signed payment once, so the agent must sign a new payment. A retry with the old one gets `replay_attempt`.
 - **The settlement is refused.** The agent gets the 402 envelope and not the result, but the handler has already run. Avoid work in a paid handler that you cannot undo.
+- **The settlement is pending.** The transaction is sent but not confirmed yet. The agent gets a result with `isError: true`, `structuredContent.status: "pending"` and the transaction, without the paid content and without `accepts`. It must send the same payment again, with the same arguments. When the payment has settled, it gets the answer of the first call, and the handler does not run again. This works for the time in `x402.response_cache.ttl`.
 - **The facilitator does not answer the settle call.** The agent gets a JSON-RPC error. The payment can still have settled.
 - **Streams.** Notifications go out before the payment settles. Do not put paid content in them.
 - **Slow handlers.** The payment must still be valid when the handler ends. Set `x402.max_timeout_seconds` higher than the longest run time.
@@ -163,7 +164,7 @@ Configuration. The cache-store name and TTL are shared with `laravel-x402`'s HTT
 | Key | Default | Effect |
 |---|---|---|
 | `x402.response_cache.cache_store` | `null` (Laravel default store) | PSR-16-bridged store name |
-| `x402.response_cache.ttl` | `3600` | Idempotency window in seconds |
+| `x402.response_cache.ttl` | `3600` | Idempotency window in seconds, and the time an agent has to finish a pending payment |
 | `x402_mcp.response_cache.prefix` | `x402:idem:mcp:` | JSON-RPC cache-key prefix |
 
 The store binding is via `laravel-x402`'s `LaravelPsr16Bridge` over Illuminate's cache repository — bind any PSR-16 backend (Redis, file, array). The TTL must comfortably exceed the nonce-store's TTL so a retry that arrives after the nonce expires still hits the response cache. Use a persistent store (Redis) in production; the array driver is process-local and only useful in tests.

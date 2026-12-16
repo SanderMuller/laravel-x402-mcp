@@ -40,7 +40,9 @@ use X402\Support\JsonReader;
  * structure produced by `JsonRpcResponse::toArray()`), minus the
  * `id` — the new retry will carry a different `id` and the caller
  * rebinds it on replay. It is stored as JSON, because a result can hold
- * objects and the cache does not restore those.
+ * objects and the cache does not restore those. The answer to a payment
+ * that is still pending is also kept here, until the agent sends that
+ * payment again.
  *
  * **Out of scope for v1.**
  *   - 402 challenges are not cached — retries must reprompt.
@@ -113,7 +115,7 @@ final readonly class PaidToolResponseCache
     }
 
     /**
-     * Store a settled response under `(scope, signature)`. Caller must
+     * Store a settled or pending response under `(scope, signature)`. Caller must
      * filter out non-cacheable cases (streamed responses, tool errors,
      * 402 challenges) before invoking this method — the adapter does
      * not enforce those rules.
