@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.5.2 - 2026-12-16
+
+<!-- verified-sha: a0caa0c47bb65ce777e35390dcdc8676f374351c -->
+
+## Changed
+
+- A payment that stays valid for more than 30 days is refused. A higher `x402.max_timeout_seconds` raises the limit.
+
+## Fixed
+
+- Fixed a lost result when the facilitator does not answer the charge. Agents now get `pending` and can resend the payment.
+
+**Full changelog:** https://github.com/SanderMuller/laravel-x402-mcp/compare/0.5.1...0.5.2
+
 ## 0.5.1 - 2026-12-16
 
 <!-- verified-sha: c7abec5ef99676970a26f8667841232f69eed3fe -->
