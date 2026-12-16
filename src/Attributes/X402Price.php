@@ -34,7 +34,7 @@ final readonly class X402Price
 
     /**
      * @param  string  $amount  Decimal in human units, e.g. "0.01" for 1¢ USDC.
-     * @param  string  $asset  Symbol for documentation; the actual contract address comes from x402 config.
+     * @param  string  $asset  Symbol from `x402.asset` or `x402.assets`. USDC uses the contract of the given network.
      * @param  string  $network  Network slug (base, base-sepolia, ethereum, polygon, arbitrum) or raw CAIP-2.
      * @param  string|null  $payTo  Optional recipient override (defaults to x402.recipient config).
      */

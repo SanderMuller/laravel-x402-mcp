@@ -6,6 +6,7 @@ namespace X402\Laravel\Mcp\Server;
 
 use Illuminate\Contracts\Config\Repository;
 use X402\Laravel\Mcp\Attributes\X402Price;
+use X402\Laravel\Support\AssetRegistry;
 use X402\Laravel\Support\ConfigReader;
 use X402\Protocol\PaymentRequired;
 use X402\Schemes\Evm\NetworkRegistry;
@@ -26,36 +27,26 @@ final readonly class ChallengeFactory
 {
     public function __construct(
         private Repository $config,
+        private AssetRegistry $assets,
     ) {}
 
     public function build(X402Price $price, string $resource, string $description): PaymentRequired
     {
-        $assetConfig = ConfigReader::array($this->config, 'x402.asset');
-        $eip712Raw = $assetConfig['eip712'] ?? [];
-        $eip712 = is_array($eip712Raw) ? $eip712Raw : [];
-
-        $decimalsRaw = $assetConfig['decimals'] ?? 6;
-        $decimals = is_int($decimalsRaw) ? $decimalsRaw : 6;
-        $atomic = PriceParser::toAtomic($price->amount, $decimals);
-
-        $address = $assetConfig['address'] ?? '';
-        $assetAddress = is_string($address) ? $address : '';
-
-        $name = $eip712['name'] ?? '';
-        $version = $eip712['version'] ?? '2';
+        $network = NetworkRegistry::toCaip2($price->network);
+        $asset = $this->assets->forNetwork($price->asset, $network);
 
         return new PaymentRequired(
             scheme: 'exact',
-            network: NetworkRegistry::toCaip2($price->network),
-            amount: $atomic,
-            asset: $assetAddress,
+            network: $network,
+            amount: PriceParser::toAtomic($price->amount, $asset->decimals),
+            asset: $asset->address,
             payTo: $price->payTo ?? ConfigReader::string($this->config, 'x402.recipient'),
             maxTimeoutSeconds: ConfigReader::int($this->config, 'x402.max_timeout_seconds', 60),
             resource: $resource,
             description: $description,
             extra: [
-                'name' => is_string($name) ? $name : '',
-                'version' => is_string($version) ? $version : '2',
+                'name' => $asset->eip712Name,
+                'version' => $asset->eip712Version,
             ],
         );
     }

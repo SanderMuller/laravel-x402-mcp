@@ -55,6 +55,8 @@ final class FetchPremiumData extends Tool
 #[X402Price(amount: '5.00', asset: 'USDC', network: 'base', payTo: '0xa11ce...')]
 ```
 
+`asset` is a symbol from `x402.asset` or `x402.assets`. A call to a tool with an unknown symbol fails. USDC uses the contract of the network in the price, so `network: 'base-sepolia'` needs no extra config. Any other token needs its own entry for each network.
+
 ### 2. Wire the gating method handlers on your Server
 
 ```php
