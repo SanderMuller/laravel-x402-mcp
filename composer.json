@@ -23,7 +23,7 @@
         "illuminate/contracts": "^12.0|^13.0",
         "illuminate/support": "^12.0|^13.0",
         "laravel/mcp": "^1.2.1",
-        "sandermuller/laravel-x402": "^0.9"
+        "sandermuller/laravel-x402": "^0.9.1"
     },
     "require-dev": {
         "dg/bypass-finals": "^1.9",

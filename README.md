@@ -143,18 +143,19 @@ A transport drop between facilitator-settle and JSON-RPC delivery would otherwis
 
 How it works:
 
-1. Before claiming the nonce, the handler computes a `CacheScope` (`tools/call|mcp://tool/{name}|sha256(canonical_args)` etc.) and looks up a cached response keyed by `(scope, signature)`.
+1. Before claiming the nonce, the handler computes a `CacheScope` (`tools/call|mcp://tool/{name}|sha256(canonical_args)` etc.) and looks up a cached response keyed by `(scope, signature, token)`.
 2. On HIT: rebuild the cached `JsonRpcResponse` with the new request's `id` and return it. No facilitator round-trip, no nonce burn.
-3. On MISS: claim the nonce, verify, run the primitive, settle, store the result under `(scope, signature)`, return.
+3. On MISS: claim the nonce, verify, run the primitive, settle, store the result under `(scope, signature, token)`, return.
 
 What's pinned in the key:
 
 - **Scope segments** — method (`tools/call` / `resources/read` / `prompts/get`), challenge resource URI (`mcp://tool/{name}` / concrete resource URI / `mcp://prompt/{name}`), and a `sha256` of the canonical-JSON `params.arguments` for tools and prompts. Two reads of `mcp://x/users/1` and `mcp://x/users/2` under the same priced template never collide; same payload + different tool name falls through to `guardReplay` and gets `replay_attempt`.
-- **Forge-resistance binding** — the EIP-3009 `signature` field. An attacker who observed the public `(network, from, nonce)` tuple post-settlement cannot produce a different request that hashes to the same key without the private key.
+- **The buyer's secret** — the settlement publishes the signed authorization and its `signature` on chain. So every 402 has a random token in `extensions`, and it is part of the key. Protocol v2 requires clients to send `extensions` back, and the official x402 clients do.
 
 What's NOT cached:
 
 - **402 challenges** — every retry must reprompt for payment.
+- **A payment without the token** — the agent gets the answer once. A retry gets an error with `status: delivered` and no `accepts`, so the agent does not pay twice. A pending payment can still be finished, but somebody who reads it on chain can do that first and get the answer.
 - **Streaming responses** (`Generator` returns) — there's no atomic snapshot to replay. If the connection drops after the settlement and before the last frame arrives, the payment stands and a retry gets `replay_attempt`.
 - **Failed calls** — they are not charged, so there is no paid result to replay.
 - **Sub-second concurrent retries** — the lookup-then-claim ordering does not eliminate retry storms. Two retries within milliseconds can both miss the lookup; one wins `guardReplay`, the other gets `replay_attempt`. Real MCP transports rarely fire sub-second retries (HTTP/2 retry policies and stdio reuse a single in-flight call), so the gap is mostly theoretical. Revisit with a pending-reservation pattern if a production deployment surfaces a real complaint.

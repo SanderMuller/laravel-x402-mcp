@@ -16,6 +16,7 @@ use Laravel\Mcp\Transport\JsonRpcResponse;
 use Throwable;
 use X402\Errors\ErrorReason;
 use X402\Exceptions\InvalidPaymentException;
+use X402\Extensions\RetryToken;
 use X402\Facilitator\SettleResult;
 use X402\Laravel\Mcp\Attributes\X402Price;
 use X402\Laravel\Mcp\Server\Cache\CacheScope;
@@ -77,7 +78,9 @@ trait PaymentGate
      *      charged, and an unpaid answer does not leave the server.
      *   3. **Cache store skips `Generator` results and unsettled calls.**
      *      Streamed responses have no atomic snapshot; a failed call
-     *      deserves a fresh handler run.
+     *      deserves a fresh handler run. For a payment without a `RetryToken`
+     *      it stores a notice without the answer: everybody can read the rest
+     *      of that payment on chain.
      *   4. **Snapshot shape is `['result' => $resultPayload]`**, plus the
      *      last known receipt under `settlement` for a payment that was
      *      pending. `PaidToolResponseCache::isValidSnapshot` rejects
@@ -161,7 +164,7 @@ trait PaymentGate
             );
         }
 
-        $verify = $this->facilitator->verify($signature, $challenge);
+        $verify = $this->facilitator->verify(RetryToken::strip($signature), $challenge);
         if (! $verify->isValid) {
             return $this->paymentRequiredResult(
                 $request,
@@ -179,10 +182,12 @@ trait PaymentGate
             return $this->endStreamOnFailure($request, $response);
         }
 
-        $resultPayload = $response->toArray()['result'] ?? null;
+        $resultPayload = JsonReader::arrayOrEmpty($response->toArray(), 'result');
 
-        if ($this->isSettled && is_array($resultPayload)) {
-            $this->responseCache->store($scope, $signature, ['result' => $resultPayload]);
+        if ($this->isSettled) {
+            $this->responseCache->store($scope, $signature, RetryToken::from($signature) === null
+                ? $this->deliveredSnapshot($resultPayload)
+                : ['result' => $resultPayload]);
         }
 
         return $response;
@@ -236,7 +241,7 @@ trait PaymentGate
         PaymentRequired $challenge,
         ?SettleResult $earlier = null,
     ): array {
-        $settle = $this->facilitator->settle($signature, $challenge);
+        $settle = $this->facilitator->settle(RetryToken::strip($signature), $challenge);
 
         // A facilitator can refuse the second attempt, for example because the
         // nonce is used. The transaction of the first one can still confirm.
@@ -299,10 +304,33 @@ trait PaymentGate
         }
 
         if ($this->isSettled) {
-            $this->responseCache->store($scope, $signature, ['result' => $result, 'settlement' => ['success' => true]]);
+            $this->responseCache->store($scope, $signature, RetryToken::from($signature) === null
+                ? $this->deliveredSnapshot($result)
+                : ['result' => $result, 'settlement' => ['success' => true]]);
         }
 
         return JsonRpcResponse::result($request->id, $result);
+    }
+
+    /**
+     * What a payment without a `RetryToken` gets after its answer went out.
+     * Without this, the buyer would get a 402 and pay a second time.
+     *
+     * @param  array<string, mixed>  $result  The answer with its receipt.
+     * @return array<string, mixed>
+     */
+    private function deliveredSnapshot(array $result): array
+    {
+        $receipt = JsonReader::arrayOrEmpty(JsonReader::arrayOrEmpty($result, '_meta'), self::META_RESPONSE_KEY);
+
+        return [
+            'result' => ($this->paymentRequiredSerializable())($this->noticeFactory([
+                'status' => 'delivered',
+                'message' => 'The payment is settled and its result is already sent. A result can be sent again only for a payment that has the `extensions` of its 402.',
+                ...array_intersect_key($receipt, ['transaction' => true]),
+            ], $receipt)),
+            'settlement' => ['success' => true],
+        ];
     }
 
     /**
@@ -435,21 +463,27 @@ trait PaymentGate
     }
 
     /**
-     * The answer while the transaction is sent but not confirmed. It must not
-     * look like a 402: a client answers `accepts` with a new payment, and the
-     * buyer would pay twice. `isError` keeps clients from reading it as the
-     * output of the tool.
-     *
      * @param  array<string, mixed>  $receipt
      */
     private function pendingFactory(array $receipt): ResponseFactory
     {
-        $payload = [
+        return $this->noticeFactory([
             'status' => 'pending',
             'message' => 'The payment is sent but not confirmed yet. Send the same payment again to get the result. Do not sign a new one.',
             ...array_intersect_key($receipt, ['tracker' => true, 'transaction' => true]),
-        ];
+        ], $receipt);
+    }
 
+    /**
+     * An answer without the content that must not look like a 402: a client
+     * answers `accepts` with a new payment, and the buyer would pay twice.
+     * `isError` keeps clients from reading it as the output of the tool.
+     *
+     * @param  array<string, mixed>  $payload
+     * @param  array<string, mixed>  $receipt
+     */
+    private function noticeFactory(array $payload, array $receipt): ResponseFactory
+    {
         return new ResponseFactory(Response::error(json_encode($payload, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES)))
             ->withStructuredContent($payload)
             ->withMeta(self::META_RESPONSE_KEY, $receipt);
@@ -498,6 +532,7 @@ trait PaymentGate
             'x402Version' => 2,
             'error' => $errorText,
             'accepts' => [$challenge->toArrayV2()],
+            'extensions' => RetryToken::challengeExtension(),
         ];
 
         $resourceInfo = $challenge->resourceInfo();

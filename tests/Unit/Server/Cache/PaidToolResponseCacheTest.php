@@ -74,7 +74,7 @@ class CacheArray implements CacheInterface
     }
 }
 
-function paidSignature(string $signatureField = '0xLEGIT-SIG', string $nonce = '0xnonce', string $from = '0xfrom'): PaymentSignature
+function paidSignature(string $signatureField = '0xLEGIT-SIG', string $nonce = '0xnonce', string $from = '0xfrom', string $token = '000102030405060708090a0b0c0d0e0f'): PaymentSignature
 {
     return new PaymentSignature(
         scheme: 'exact',
@@ -87,6 +87,7 @@ function paidSignature(string $signatureField = '0xLEGIT-SIG', string $nonce = '
                 'validBefore' => 9999999999,
             ],
         ],
+        extensions: ['php-x402-retry-token' => ['info' => ['token' => $token]]],
     );
 }
 
@@ -110,6 +111,15 @@ it('produces a miss when the EIP-3009 signature differs but the auth tuple match
 
     expect($cache->lookup($scope, paidSignature(signatureField: '0xATTACKER-FORGED')))->toBeNull();
 });
+
+it('produces a miss for the same payment with another retry token or without one', function (string $token): void {
+    $cache = new PaidToolResponseCache(new CacheArray());
+    $scope = CacheScope::forToolCall('echo', []);
+
+    $cache->store($scope, paidSignature(), ['result' => ['protected' => true]]);
+
+    expect($cache->lookup($scope, paidSignature(token: $token)))->toBeNull();
+})->with(['another token' => str_repeat('f', 32), 'no token' => '']);
 
 it('isolates entries across primitives: tools/call cache does not satisfy resources/read retry', function (): void {
     $cache = new PaidToolResponseCache(new CacheArray());

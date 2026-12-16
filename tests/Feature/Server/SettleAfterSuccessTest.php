@@ -85,6 +85,9 @@ final class LoggingFacilitator implements FacilitatorClient
     /** @var list<string> */
     public array $events = [];
 
+    /** @var list<array<string, mixed>|null> */
+    public array $extensions = [];
+
     /** Replaces the normal answer to a settle call. */
     public ?SettleResult $settlement = null;
 
@@ -96,6 +99,7 @@ final class LoggingFacilitator implements FacilitatorClient
     public function verify(PaymentSignature $signature, PaymentRequired $challenge): VerifyResult
     {
         $this->events[] = 'verify';
+        $this->extensions[] = $signature->extensions;
 
         return new VerifyResult(true, null, '0xpayer');
     }
@@ -103,6 +107,7 @@ final class LoggingFacilitator implements FacilitatorClient
     public function settle(PaymentSignature $signature, PaymentRequired $challenge): SettleResult
     {
         $this->events[] = 'settle';
+        $this->extensions[] = $signature->extensions;
 
         if ($this->settleThrows instanceof Throwable) {
             throw $this->settleThrows;
@@ -202,6 +207,12 @@ dataset('paid answers', [
     'a stream' => [static function (): Generator {
         yield Response::text('paid content');
     }],
+]);
+
+// Somebody who rebuilds the payment from the chain has none, or the one of another challenge.
+dataset('extensions of somebody else', [
+    'no token' => [[]],
+    'another token' => [['php-x402-retry-token' => ['info' => ['token' => str_repeat('f', 32)]]]],
 ]);
 
 dataset('failed calls', [
@@ -545,4 +556,75 @@ it('asks for a new payment when the pending transaction failed', function (strin
     expect($frame)->toHaveKey('result.structuredContent.error', 'invalid_transaction_state')
         ->toHaveKey('result.structuredContent.accepts')
         ->and(json_encode($frame))->not->toContain('paid content');
+})->with('gated methods');
+
+it('gives a paid answer again only to the agent that has the retry token', function (string $method, array $extensions): void {
+    $facilitator = new LoggingFacilitator();
+    $nonces = new InMemoryNonceStore();
+    $payment = buildPaymentMeta('0x000000000000000000000000000000000000beef');
+    $script = static fn (): Response => Response::text('paid content');
+
+    callScripted($method, $script, $facilitator, $payment, $nonces);
+    $other = finalFrame(callScripted($method, $script, $facilitator, [...$payment, 'extensions' => $extensions], $nonces));
+    $retry = finalFrame(callScripted($method, $script, $facilitator, $payment, $nonces));
+
+    expect(json_encode($other))->toContain('replay_attempt')->not->toContain('paid content')
+        ->and(json_encode($retry))->toContain('paid content')
+        ->and($facilitator->events)->toBe(['verify', 'settle']);
+})->with('gated methods')->with('extensions of somebody else');
+
+it('finishes a pending payment only for the agent that has the retry token', function (string $method, array $extensions): void {
+    $facilitator = new LoggingFacilitator();
+    $nonces = new InMemoryNonceStore();
+    $payment = buildPaymentMeta('0x000000000000000000000000000000000000beef');
+    $script = static fn (): Response => Response::text('paid content');
+
+    $facilitator->settlement = pendingSettlement();
+    callScripted($method, $script, $facilitator, $payment, $nonces);
+
+    $facilitator->settlement = null;
+    $other = finalFrame(callScripted($method, $script, $facilitator, [...$payment, 'extensions' => $extensions], $nonces));
+    $finished = finalFrame(callScripted($method, $script, $facilitator, $payment, $nonces));
+
+    expect(json_encode($other))->toContain('replay_attempt')->not->toContain('paid content')
+        ->and(json_encode($finished))->toContain('paid content');
+})->with('gated methods')->with('extensions of somebody else');
+
+it('gives the answer once to an agent that does not send the retry token back', function (string $method, bool $isPendingFirst): void {
+    $facilitator = new LoggingFacilitator();
+    $nonces = new InMemoryNonceStore();
+    $payment = array_diff_key(buildPaymentMeta('0x000000000000000000000000000000000000beef'), ['extensions' => true]);
+    $script = static fn (): Response => Response::text('paid content');
+
+    if ($isPendingFirst) {
+        $facilitator->settlement = pendingSettlement();
+        callScripted($method, $script, $facilitator, $payment, $nonces);
+        $facilitator->settlement = null;
+    }
+
+    $paid = finalFrame(callScripted($method, $script, $facilitator, $payment, $nonces));
+    $again = finalFrame(callScripted($method, $script, $facilitator, $payment, $nonces));
+
+    expect(json_encode($paid))->toContain('paid content')
+        ->and($again)->toHaveKey('result.isError', true)
+        ->toHaveKey('result.structuredContent.status', 'delivered')
+        ->toHaveKey('result.structuredContent.transaction', '0xtxhash')
+        ->toHaveKey('result._meta', ['x402/payment-response' => expectedReceipt()])
+        ->and(json_encode($again))->not->toContain('paid content')
+        ->and(json_encode($again))->not->toContain('accepts');
+})->with('gated methods')->with(['settled at once' => false, 'pending first' => true]);
+
+it('puts another retry token in every challenge and does not give it to the facilitator', function (string $method): void {
+    $script = static fn (): Response => Response::text('paid content');
+    $facilitator = new LoggingFacilitator();
+
+    $first = finalFrame(callScripted($method, $script, $facilitator, []));
+    $second = finalFrame(callScripted($method, $script, $facilitator, []));
+    callScripted($method, $script, $facilitator, buildPaymentMeta('0x000000000000000000000000000000000000beef'));
+
+    $token = 'result.structuredContent.extensions.php-x402-retry-token.info.token';
+
+    expect(data_get($first, $token))->toMatch('/^[0-9a-f]{32}$/')
+        ->and(data_get($second, $token))->not->toBe(data_get($first, $token))
+        ->and($facilitator->extensions)->toBe([null, null]);
 })->with('gated methods');

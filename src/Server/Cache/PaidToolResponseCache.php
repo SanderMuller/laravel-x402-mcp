@@ -9,6 +9,7 @@ use Psr\Log\NullLogger;
 use Psr\SimpleCache\CacheInterface;
 use stdClass;
 use Throwable;
+use X402\Extensions\RetryToken;
 use X402\Protocol\PaymentSignature;
 use X402\Server\IdempotencyKeyBuilder;
 use X402\Support\JsonReader;
@@ -28,10 +29,10 @@ use X402\Support\JsonReader;
  *
  *   - The transport-specific scope (`[method, challengeResource, ...]`)
  *     via the `CacheScope` value object the caller passes in.
- *   - The forge-resistance binding: the EIP-3009 `signature` field
- *     extracted from the signed payload. JSON re-encoding is
- *     non-canonical, so we cannot bind to raw payload bytes; binding to
- *     the cryptographic signature gives the same forge-resistance.
+ *   - The forge-resistance binding: the `signature` field of the signed
+ *     payload, and the `RetryToken` that the challenge gave to the buyer.
+ *     The signature alone is public on chain after the settlement. JSON
+ *     re-encoding is non-canonical, so we cannot bind to raw payload bytes.
  *   - A configurable, transport-namespaced prefix (`x402:idem:mcp:` by
  *     default) so HTTP and JSON-RPC consumers can co-exist on a shared
  *     Redis without colliding.
@@ -169,10 +170,6 @@ final readonly class PaidToolResponseCache
             return null;
         }
 
-        // The forge-resistance pin — `signature` is the EIP-3009 cryptographic
-        // signature over the authorization. Only the private-key holder can
-        // produce it, so two different requests with the same `(network, from,
-        // nonce)` tuple but different bytes hash to different keys.
         $signatureField = JsonReader::stringOrNull($signature->payload, 'signature');
 
         if ($signatureField === null || $signatureField === '') {
@@ -183,7 +180,7 @@ final readonly class PaidToolResponseCache
             network: $signature->network,
             from: $auth['from'],
             nonce: $auth['nonce'],
-            bindingBytes: strtolower($signatureField),
+            bindingBytes: strtolower($signatureField) . "\0" . RetryToken::from($signature),
             scope: $scope->segments,
             prefix: $this->prefix,
         );

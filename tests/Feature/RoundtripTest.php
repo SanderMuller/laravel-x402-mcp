@@ -102,6 +102,7 @@ function roundtripPaymentMeta(string $value = '10000'): array
                 'nonce' => '0x' . bin2hex(random_bytes(32)),
             ],
         ],
+        'extensions' => ['php-x402-retry-token' => ['info' => ['token' => bin2hex(random_bytes(16))]]],
     ];
 }
 
