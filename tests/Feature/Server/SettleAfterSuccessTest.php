@@ -376,7 +376,7 @@ it('does not replay a refused settlement as the answer', function (string $metho
 
     $retry = finalFrame(callScripted($method, $script, $facilitator, $payment, $nonces));
 
-    expect($retry)->toHaveKey('result.structuredContent.error', 'Nonce already used (replay attempt). (replay_attempt)');
+    expect($retry)->toHaveKey('result.structuredContent.error', 'replay_attempt');
 })->with('gated methods');
 
 it('refuses a payment that is not for the offer', function (string $method, array $accepted, string $value, string $reason): void {
@@ -542,7 +542,46 @@ it('stays pending when the facilitator refuses the second attempt for another re
         ->toHaveKey('result.structuredContent.transaction', '0xpendingtx');
 })->with('gated methods');
 
-it('asks for a new payment when the pending transaction failed', function (string $method): void {
+it('gives a paid answer again after the payment expired', function (string $method): void {
+    $facilitator = new LoggingFacilitator();
+    $nonces = new InMemoryNonceStore();
+    $payment = buildPaymentMeta('0x000000000000000000000000000000000000beef');
+    $script = static fn (): Response => Response::text('paid content');
+
+    $paid = finalFrame(callScripted($method, $script, $facilitator, $payment, $nonces));
+    $payment['payload']['authorization']['validBefore'] = 1;
+
+    expect(finalFrame(callScripted($method, $script, $facilitator, $payment, $nonces)))->toBe($paid)
+        ->and($facilitator->events)->toBe(['verify', 'settle']);
+})->with('gated methods');
+
+it('does not ask for a new payment when the buyer may have been charged', function (string $method, string $transaction, string $reason): void {
+    // Somebody can copy the payment from the transaction and submit it first.
+    // The buyer is then charged, and the facilitator reports a failure.
+    $facilitator = new LoggingFacilitator();
+    $facilitator->settlement = new SettleResult(false, $transaction, 'eip155:8453', '0xpayer', $reason);
+
+    $nonces = new InMemoryNonceStore();
+    $payment = buildPaymentMeta('0x000000000000000000000000000000000000beef');
+    $script = static fn (): Response => Response::text('paid content');
+
+    $failed = finalFrame(callScripted($method, $script, $facilitator, $payment, $nonces));
+    $retry = finalFrame(callScripted($method, $script, $facilitator, $payment, $nonces));
+
+    expect($failed)->toHaveKey('result.isError', true)
+        ->toHaveKey('result.structuredContent.status', 'unknown')
+        ->toHaveKey('result.structuredContent.error', $reason)
+        ->and($retry)->toHaveKey('result.structuredContent.status', 'unknown')
+        ->toHaveKey('result.structuredContent.error', 'replay_attempt')
+        ->and(json_encode([$failed, $retry]))->toContain('Payer 0xfrom, nonce 0x')
+        ->not->toContain('accepts')
+        ->and(json_encode([$failed, $retry]))->not->toContain('paid content');
+})->with('gated methods')->with([
+    'transaction failed' => ['0xfailedtx', 'invalid_exact_evm_transaction_failed'],
+    'nonce used' => ['', 'invalid_exact_evm_nonce_already_used'],
+]);
+
+it('does not ask for a new payment when the pending transaction failed', function (string $method): void {
     $facilitator = new LoggingFacilitator();
     $payment = buildPaymentMeta('0x000000000000000000000000000000000000beef');
     $script = static fn (): Response => Response::text('paid content');
@@ -554,7 +593,8 @@ it('asks for a new payment when the pending transaction failed', function (strin
     $frame = finalFrame(callScripted($method, $script, $facilitator, $payment));
 
     expect($frame)->toHaveKey('result.structuredContent.error', 'invalid_transaction_state')
-        ->toHaveKey('result.structuredContent.accepts')
+        ->toHaveKey('result.structuredContent.transaction', '0xpendingtx')
+        ->and(json_encode($frame))->not->toContain('accepts')
         ->and(json_encode($frame))->not->toContain('paid content');
 })->with('gated methods');
 

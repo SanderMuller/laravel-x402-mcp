@@ -116,7 +116,7 @@ Differences from tool gating:
 2. If unpriced — passes through to the standard `CallTool`.
 3. If priced — reads `params._meta["x402/payment"]` for the signed payload, verifies it via the bound `FacilitatorClient`, then runs the tool.
 4. If the tool succeeds — settles the payment and injects `result._meta["x402/payment-response"]` with the settlement receipt.
-5. If the payment is missing, refused or not settled, returns a tool result with `isError: true` + `structuredContent: PaymentRequired` + `content[0].text` (JSON-stringified).
+5. If the payment is missing or refused, returns a tool result with `isError: true` + `structuredContent: PaymentRequired` + `content[0].text` (JSON-stringified).
 
 The replay store from `laravel-x402` is reused — concurrent requests with the same authorization are rejected before hitting the facilitator.
 
@@ -128,6 +128,7 @@ Validation and authorization failures carry their own message. Any other excepti
 
 - **Retry after a failed call.** The server accepts each signed payment once, so the agent must sign a new payment. A retry with the old one gets `replay_attempt`.
 - **The settlement is refused.** The agent gets the 402 envelope and not the result, but the handler has already run. Avoid work in a paid handler that you cannot undo.
+- **The transaction failed, or the nonce is used.** The buyer may still be charged, because somebody can copy a payment from its transaction and submit it first. The agent gets a result with `isError: true`, `structuredContent.status: "unknown"`, the payer and the nonce, without `accepts`, so it does not pay again by itself. Check the payment on chain. A `replay_attempt` has the same shape.
 - **The settlement is pending.** The transaction is sent but not confirmed yet. The agent gets a result with `isError: true`, `structuredContent.status: "pending"` and the transaction, without the paid content and without `accepts`. It must send the same payment again, with the same arguments. When the payment has settled, it gets the answer of the first call, and the handler does not run again. This works for the time in `x402.response_cache.ttl`.
 - **The facilitator does not answer the settle call.** The agent gets a JSON-RPC error. The payment can still have settled.
 - **Streams.** Notifications go out before the payment settles. Do not put paid content in them.

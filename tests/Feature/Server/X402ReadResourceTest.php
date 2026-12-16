@@ -375,10 +375,10 @@ it('does not cache a failed call — the result is never replayed as a success',
     /** @var array<string, mixed> $secondResult */
     $secondResult = $second->toArray()['result'];
 
-    // Not a replay of the stored failure: the retry is a fresh challenge.
+    // Not a replay of the stored failure: the replay guard refuses the retry.
     expect($secondResult)->not->toBe($firstResult)
         ->and($secondResult['isError'] ?? null)->toBeTrue()
-        ->and($secondResult['structuredContent']['x402Version'] ?? null)->toBe(2);
+        ->and($secondResult['structuredContent']['error'] ?? null)->toBe('replay_attempt');
 });
 
 it('hides the exception message of a failed call when app.debug is off', function (): void {

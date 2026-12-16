@@ -71,9 +71,9 @@ trait PaymentGate
      * Order is load-bearing:
      *   1. **Cache lookup precedes `guardReplay`.** A legitimate retry of a
      *      previously settled call must hit the cache before the nonce
-     *      store rejects the duplicate authorization. A payment that was
-     *      pending skips the other checks too: it passed them before its
-     *      transaction was sent, and can have expired since.
+     *      store rejects the duplicate authorization. It skips the other
+     *      checks too: the payment passed them before, and can have expired
+     *      since.
      *   2. **The handler runs before `settle`.** A failed call is not
      *      charged, and an unpaid answer does not leave the server.
      *   3. **Cache store skips `Generator` results and unsettled calls.**
@@ -139,23 +139,23 @@ trait PaymentGate
         $scope = $scopeFor($target);
         $cached = $this->responseCache->lookup($scope, $signature);
 
-        if (isset($cached['settlement'])) {
-            return $this->resumePending($request, $cached, $scope, $signature, $challenge);
+        if ($cached !== null) {
+            return isset($cached['settlement'])
+                ? $this->resumePending($request, $cached, $scope, $signature, $challenge)
+                : JsonRpcResponse::result($request->id, JsonReader::arrayOrEmpty($cached, 'result'));
         }
 
         try {
             $this->guardOffer($signature, $challenge);
             new ExactScheme()->verifyShape($signature, $challenge);
-
-            if ($cached !== null) {
-                /** @var array<string, mixed> $resultPayload */
-                $resultPayload = $cached['result'];
-
-                return JsonRpcResponse::result($request->id, $resultPayload);
-            }
-
             $this->guardReplay($signature);
         } catch (InvalidPaymentException $invalidPaymentException) {
+            if ($invalidPaymentException->reason === ErrorReason::ReplayAttempt) {
+                return JsonRpcResponse::result($request->id, ($this->paymentRequiredSerializable())(
+                    $this->chargeUnknownFactory(ErrorReason::ReplayAttempt->value, $signature),
+                ));
+            }
+
             return $this->paymentRequiredResult(
                 $request,
                 $challenge,
@@ -257,10 +257,11 @@ trait PaymentGate
         }
 
         if (! $settle->success) {
-            return ($this->paymentRequiredSerializable())($this->paymentRequiredFactory(
-                $challenge,
-                $settle->errorReason ?? ErrorReason::UnexpectedSettleError->value,
-            ));
+            $reason = $settle->errorReason ?? ErrorReason::UnexpectedSettleError->value;
+
+            return ($this->paymentRequiredSerializable())($settle->mayHaveCharged()
+                ? $this->chargeUnknownFactory($reason, $signature, $settle->transaction)
+                : $this->paymentRequiredFactory($challenge, $reason));
         }
 
         $this->isSettled = true;
@@ -306,7 +307,7 @@ trait PaymentGate
         if ($this->isSettled) {
             $this->responseCache->store($scope, $signature, RetryToken::from($signature) === null
                 ? $this->deliveredSnapshot($result)
-                : ['result' => $result, 'settlement' => ['success' => true]]);
+                : ['result' => $result]);
         }
 
         return JsonRpcResponse::result($request->id, $result);
@@ -329,7 +330,6 @@ trait PaymentGate
                 'message' => 'The payment is settled and its result is already sent. A result can be sent again only for a payment that has the `extensions` of its 402.',
                 ...array_intersect_key($receipt, ['transaction' => true]),
             ], $receipt)),
-            'settlement' => ['success' => true],
         ];
     }
 
@@ -475,6 +475,28 @@ trait PaymentGate
     }
 
     /**
+     * The server accepted this payment before and no longer knows how it
+     * ended, or its settlement failed in a way that can still charge the
+     * buyer: somebody can copy a payment from its transaction and submit it
+     * first.
+     */
+    private function chargeUnknownFactory(string $reason, PaymentSignature $signature, string $transaction = ''): ResponseFactory
+    {
+        $auth = $signature->authorization();
+
+        return $this->noticeFactory([
+            'status' => 'unknown',
+            'error' => $reason,
+            'message' => sprintf(
+                'The payment may have been charged. Payer %s, nonce %s: check on chain before you pay again.',
+                $auth['from'] ?? 'unknown',
+                $auth['nonce'] ?? 'unknown',
+            ),
+            ...($transaction === '' ? [] : ['transaction' => $transaction]),
+        ]);
+    }
+
+    /**
      * An answer without the content that must not look like a 402: a client
      * answers `accepts` with a new payment, and the buyer would pay twice.
      * `isError` keeps clients from reading it as the output of the tool.
@@ -482,11 +504,12 @@ trait PaymentGate
      * @param  array<string, mixed>  $payload
      * @param  array<string, mixed>  $receipt
      */
-    private function noticeFactory(array $payload, array $receipt): ResponseFactory
+    private function noticeFactory(array $payload, array $receipt = []): ResponseFactory
     {
-        return new ResponseFactory(Response::error(json_encode($payload, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES)))
-            ->withStructuredContent($payload)
-            ->withMeta(self::META_RESPONSE_KEY, $receipt);
+        $factory = new ResponseFactory(Response::error(json_encode($payload, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES)))
+            ->withStructuredContent($payload);
+
+        return $receipt === [] ? $factory : $factory->withMeta(self::META_RESPONSE_KEY, $receipt);
     }
 
     private function paymentRequiredResult(
