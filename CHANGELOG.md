@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.5.1 - 2026-12-16
+
+<!-- verified-sha: c7abec5ef99676970a26f8667841232f69eed3fe -->
+
+## Fixed
+
+- Fixed a missing `x402.recipient` giving agents a 402 they could not pay. The call now fails with an error that names the setting.
+
+**Full changelog:** https://github.com/SanderMuller/laravel-x402-mcp/compare/0.5.0...0.5.1
+
 ## 0.5.0 - 2026-12-16
 
 <!-- verified-sha: a033f6c893ad8d201ec24c99fce96eec25cf4307 -->
