@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.4.1 - 2026-12-16
+
+<!-- verified-sha: 01264b011d617362ffaff0cfddff2a243262fbc2 -->
+
+## Fixed
+
+- Fixed paid `resources/read` calls on `laravel/mcp` 1.4: the buyer was charged and got an error instead of the resource. Affects 0.4.0. On older `laravel/mcp` versions, nothing changes.
+
+**Full changelog:** https://github.com/SanderMuller/laravel-x402-mcp/compare/0.4.0...0.4.1
+
 ## 0.4.0 - 2026-09-19
 
 <!-- verified-sha: c1cee55eb13af947833a410cb80c0dbc9247c17b -->
