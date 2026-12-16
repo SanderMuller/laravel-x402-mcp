@@ -38,11 +38,11 @@ use X402\Laravel\Mcp\Attributes\X402Price;
  */
 final class ListToolsCommand extends Command
 {
-    private const TYPE_TOOL = 'Tool';
+    private const string TYPE_TOOL = 'Tool';
 
-    private const TYPE_RESOURCE = 'Resource';
+    private const string TYPE_RESOURCE = 'Resource';
 
-    private const TYPE_PROMPT = 'Prompt';
+    private const string TYPE_PROMPT = 'Prompt';
 
     protected $signature = 'x402-mcp:list-tools
         {server : Fully-qualified Laravel\\Mcp\\Server subclass to inspect}';

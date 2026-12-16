@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace Workbench\App\Mcp;
 
-use Laravel\Mcp\Server\Server;
+use Laravel\Mcp\Server;
 use Workbench\App\Tools\FetchPremiumDataTool;
 use X402\Laravel\Mcp\Server\Concerns\WithX402Payment;
 

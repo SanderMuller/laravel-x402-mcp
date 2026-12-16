@@ -77,12 +77,5 @@ jobs:
       - name: List installed dependencies
         run: composer show -D
 
-      - name: Cache PHPUnit results
-        uses: actions/cache@v6
-        with:
-          path: .phpunit.cache/
-          key: phpunit-cache-${{ matrix.php }}-${{ matrix.laravel }}-${{ matrix.mcp }}-${{ matrix.stability }}-${{ hashFiles('tests/**') }}
-          restore-keys: phpunit-cache-${{ matrix.php }}-${{ matrix.laravel }}-${{ matrix.mcp }}-${{ matrix.stability }}-
-
       - name: Execute tests
         run: vendor/bin/pest --ci

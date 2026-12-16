@@ -22,7 +22,7 @@ final class PaymentRequiredResult
      * Spec / TS reference: `MCP_PAYMENT_REQUIRED_CODE = 402`. Exposed
      * here so callers don't have to hard-code the integer.
      */
-    public const CODE = 402;
+    public const int CODE = 402;
 
     /**
      * Inspect a tool-call result (`response.toArray()['result']`) and

@@ -34,7 +34,7 @@ it('advertises x402/price under _meta for priced tools', function (): void {
     $request = new JsonRpcRequest(id: 1, method: 'tools/list', params: []);
 
     /** @var array<string, mixed> $result */
-    $result = (new X402ListTools())->handle($request, $context)->toArray()['result'];
+    $result = new X402ListTools()->handle($request, $context)->toArray()['result'];
 
     /** @var list<array<string, mixed>> $tools */
     $tools = $result['tools'];
@@ -58,7 +58,7 @@ it('does not attach _meta x402/price to free tools', function (): void {
     $request = new JsonRpcRequest(id: 1, method: 'tools/list', params: []);
 
     /** @var array<string, mixed> $result */
-    $result = (new X402ListTools())->handle($request, $context)->toArray()['result'];
+    $result = new X402ListTools()->handle($request, $context)->toArray()['result'];
 
     /** @var list<array<string, mixed>> $tools */
     $tools = $result['tools'];
@@ -90,7 +90,7 @@ it('includes payTo in advertised price when the attribute overrides it', functio
     $request = new JsonRpcRequest(id: 1, method: 'tools/list', params: []);
 
     /** @var array<string, mixed> $result */
-    $result = (new X402ListTools())->handle($request, $context)->toArray()['result'];
+    $result = new X402ListTools()->handle($request, $context)->toArray()['result'];
 
     /** @var list<array<string, mixed>> $tools */
     $tools = $result['tools'];

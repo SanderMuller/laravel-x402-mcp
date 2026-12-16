@@ -5,6 +5,7 @@ declare(strict_types=1);
 use SanderMuller\BoostCore\Config\BoostConfig;
 use SanderMuller\BoostCore\Enums\Agent;
 use SanderMuller\BoostCore\Enums\Tag;
+use SanderMuller\BoostCore\Skills\Remote\RemoteSkillSource;
 
 /**
  * boost-core configuration — which AI agents `vendor/bin/boost sync` writes to,
@@ -26,6 +27,12 @@ use SanderMuller\BoostCore\Enums\Tag;
  * REWRITES the whole `withTags()` list from the picker (and drops the call when
  * you select nothing) — keep `voice` checked there, or add it back afterwards.
  *
+ * `withRemoteSkills()` pulls skills straight from GitHub. The entry below is
+ * repo-init's canonical set, pinned to a commit SHA so an upstream push cannot
+ * change what lands here. The first sync downloads it; set `BOOST_GITHUB_TOKEN`
+ * if you hit GitHub's anonymous rate limit. To opt out, keep the entry and add
+ * `->withExcludedSkills(['cloudflare/security-audit-skill:security-audit'])`.
+ *
  * Docs: https://github.com/sandermuller/boost-core
  */
 return BoostConfig::configure()
@@ -39,5 +46,29 @@ return BoostConfig::configure()
         'sandermuller/package-boost-laravel',
         'sandermuller/package-boost-php',
     ])
-    ->withTags(['voice', Tag::Php, Tag::Github])
+    ->withTags(['voice', Tag::Php, Tag::Laravel, Tag::Github, 'release-automation'])
+    // Project facts that the shared skills read. `vendor/bin/boost slots` lists
+    // the slots, `vendor/bin/boost validate` checks the values.
+    ->withConventions([
+        'schema-version' => 1,
+        'github' => [
+            'owner' => 'SanderMuller',
+            'repo' => 'laravel-x402-mcp',
+            'default_base_branch' => 'main',
+        ],
+        'testing' => [
+            'backend_framework' => 'pest',
+        ],
+        'quality' => [
+            'rector' => true,
+        ],
+        'spec' => [
+            'filename_pattern' => 'internal/specs/{slug}.md',
+        ],
+    ])
+    ->withRemoteSkills([
+        RemoteSkillSource::githubPath('cloudflare/security-audit-skill', 'c1c8a8c1471069fb0e188eeaff69b8e8db6564a8', [
+            'security-audit' => 'skills/security-audit',
+        ]),
+    ])
     ->withDisabledEmitters([]);

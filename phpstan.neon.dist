@@ -1,34 +1,29 @@
 includes:
-    - phar://phpstan.phar/conf/bleedingEdge.neon
     - phpstan-baseline.neon
+    - phar://phpstan.phar/conf/bleedingEdge.neon
     - vendor/spaze/phpstan-disallowed-calls/disallowed-dangerous-calls.neon
     - vendor/spaze/phpstan-disallowed-calls/disallowed-execution-calls.neon
     - vendor/spaze/phpstan-disallowed-calls/disallowed-insecure-calls.neon
 
+rules:
+    # Hand-picked symplify/phpstan-rules rules (its rule sets are off, see
+    # parameters.symplify). The list is hihaho/phpstan.neon's.
+    - Symplify\PHPStanRules\Rules\StringFileAbsolutePathExistsRule
+    - Symplify\PHPStanRules\Rules\Complexity\NoArrayMapWithArrayCallableRule
+    - Symplify\PHPStanRules\Rules\Complexity\ForbiddenArrayMethodCallRule
+    - Symplify\PHPStanRules\Rules\ForbiddenMultipleClassLikeInOneFileRule
+    - Symplify\PHPStanRules\Rules\NoDynamicNameRule
+    - Symplify\PHPStanRules\Rules\NoGlobalConstRule
+    - Symplify\PHPStanRules\Rules\PreventParentMethodVisibilityOverrideRule
+    - Symplify\PHPStanRules\Rules\Enum\RequireUniqueEnumConstantRule
+    - Symplify\PHPStanRules\Rules\UppercaseConstantRule
+    - Symplify\PHPStanRules\Rules\PHPUnit\PublicStaticDataProviderRule
+    - Symplify\PHPStanRules\Rules\Explicit\NoMissingVariableDimFetchRule
+
 parameters:
     tmpDir: .cache/phpstan
 
-    paths:
-        - src
-        - tests
-
-    level: max
-
-    type_coverage:
-        return: 100
-        param: 100
-        property: 100
-        constant: 0
-        declare: 100
-
-    type_perfect:
-        null_over_false: true
-        no_mixed: false
-        narrow_param: false
-        narrow_return: true
-
-    # symplify/phpstan-rules 14.17 loads every rule set and turns it on by
-    # default. Before that none of them ran here, so keep them off.
+    # symplify/phpstan-rules turns these rule sets on by default.
     symplify:
         naming: false
         complexity: false
@@ -41,14 +36,39 @@ parameters:
         collections: false
         phpunit: false
 
-    cognitive_complexity:
-        class: 80
-        function: 20
+    paths:
+        - src
+        - tests
+        - workbench
+
+    level: max
 
     strictRules:
         allRules: true
 
     editorUrl: 'phpstorm://open?file=%%file%%&line=%%line%%'
+
+    type_coverage:
+        return: 100
+        param: 100
+        property: 100
+        constant: 100
+
+    type_perfect:
+        null_over_false: true
+        narrow_return: true
+        narrow_param: true
+
+    cognitive_complexity:
+        class: 80
+        function: 20
+
+    # Off at every level, and phpstan-strict-rules does not set them.
+    checkTooWideReturnTypesInProtectedAndPublicMethods: true
+    checkTooWideParameterOutInProtectedAndPublicMethods: true
+    checkTooWideThrowTypesInProtectedAndPublicMethods: true
+    reportAlwaysTrueInLastCondition: true
+    reportAnyTypeWideningInVarTag: true
 
     treatPhpDocTypesAsCertain: false
 
@@ -56,67 +76,44 @@ parameters:
         -
             identifier: trait.unused
             reportUnmatched: false
-
+        # Pest's expectation API is marked @internal but is the intended public
+        # surface for tests. Allow calling it from our tests/.
+        -
+            identifier: method.internalClass
+            paths:
+                - tests/*
+            reportUnmatched: false
+        # NoDynamicNameRule (registered above) fires on the dynamic dispatch test
+        # helpers use. hihaho/phpstan.neon scopes the same identifier out of tests/.
+        -
+            identifier: symplify.noDynamicName
+            paths:
+                - tests/*
+            reportUnmatched: false
         -
             identifier: method.notFound
             path: tests/
-            reportUnmatched: false
-        -
-            identifier: method.internalClass
-            path: tests/
-            reportUnmatched: false
         -
             identifier: method.nonObject
             path: tests/
-            reportUnmatched: false
-        -
-            identifier: staticMethod.dynamicCall
-            path: tests/
-            reportUnmatched: false
-        -
-            identifier: classConstant.internalClass
-            path: tests/
-            reportUnmatched: false
-        # pest-plugin-arch's ArchExpectation interface is marked @internal but
-        # the fluent helpers (ignoring, etc.) are the user-facing API.
-        -
-            identifier: method.internalInterface
-            path: tests/Arch/
-            reportUnmatched: false
         # JSON-RPC response toArray() returns mixed-keyed; tests assert on
         # nested error fields where the shape is known by inspection.
         -
             identifier: offsetAccess.nonOffsetAccessible
             path: tests/
-            reportUnmatched: false
         # Laravel\Mcp\Response::json() is marked @internal but is the
         # canonical Tool return helper.
         -
             identifier: staticMethod.internal
-            path: tests/
-            reportUnmatched: false
+            paths:
+                - tests/*
+                - workbench/*
         # X402CallTool replicates parent CallTool's `Container::call([$tool, 'handle'])`
         # — PHPStan strict-rules wants a Closure shape, but the array form is what the
-        # parent uses and what laravel/mcp's container autowires. Generator generic
-        # variance is similar interop noise.
+        # parent uses and what laravel/mcp's container autowires.
         -
             identifier: argument.type
             path: src/Server/Methods/X402CallTool.php
-            reportUnmatched: false
-        -
-            identifier: return.type
-            path: src/Server/Methods/X402CallTool.php
-            reportUnmatched: false
-        # Same Generator generic variance as X402CallTool — toJsonRpcStreamedResponse
-        # returns Generator<mixed, JsonRpcResponse> not Generator<int, JsonRpcResponse>.
-        -
-            identifier: return.type
-            path: src/Server/Methods/X402ReadResource.php
-            reportUnmatched: false
-        -
-            identifier: return.type
-            path: src/Server/Methods/X402GetPrompt.php
-            reportUnmatched: false
         # CursorPaginator's $items param is Collection<int, mixed>, the trait's
         # advertisePrices() takes Collection<int, Primitive>, and each list
         # handler passes Collection<int, Tool|Resource|Prompt>. PHP generics
@@ -126,13 +123,22 @@ parameters:
         -
             identifier: argument.type
             path: src/Server/Concerns/AdvertisesX402Price.php
-            reportUnmatched: false
         -
             identifier: argument.type
             paths:
                 - src/Server/Methods/X402ListTools.php
                 - src/Server/Methods/X402ListResources.php
                 - src/Server/Methods/X402ListPrompts.php
+        # The helpers share one file so that Pest can load them for any subset of tests.
+        -
+            identifier: symplify.multipleClassLikeInFile
+            path: tests/Support/X402TestHelpers.php
+        # laravel/mcp 1.4 moved this method to ResourceInvoker. The call is live on
+        # 1.2 and 1.3 only.
+        -
+            message: '#^Call to an undefined method X402\\Laravel\\Mcp\\Server\\Methods\\X402ReadResource\:\:invokeResource\(\)\.$#'
+            identifier: method.notFound
+            path: src/Server/Methods/X402ReadResource.php
             reportUnmatched: false
         # laravel/mcp 1.0 widened `Server::$tools` to allow ToolSearch groups
         # (`array<int|string, Tool|class-string<Tool>|array<...>>`). Test
@@ -140,12 +146,7 @@ parameters:
         # supported minor but not *identical* to the 1.0 parent PHPDoc.
         -
             identifier: property.phpDocType
-            path: tests/
-            reportUnmatched: false
-        # laravel/mcp 1.4 moved this method to ResourceInvoker. The call is live on
-        # 1.2 and 1.3 only.
-        -
-            message: '#^Call to an undefined method X402\\Laravel\\Mcp\\Server\\Methods\\X402ReadResource\:\:invokeResource\(\)\.$#'
-            identifier: method.notFound
-            path: src/Server/Methods/X402ReadResource.php
+            paths:
+                - tests/*
+                - workbench/*
             reportUnmatched: false

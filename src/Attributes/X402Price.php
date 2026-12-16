@@ -30,7 +30,7 @@ final readonly class X402Price
      * Wire-format `_meta` key for advertised prices on
      * `tools/list` / `resources/list` / `prompts/list`.
      */
-    public const META_KEY = 'x402/price';
+    public const string META_KEY = 'x402/price';
 
     /**
      * @param  string  $amount  Decimal in human units, e.g. "0.01" for 1¢ USDC.
@@ -54,7 +54,7 @@ final readonly class X402Price
      */
     public static function resolveFor(Primitive $primitive): ?self
     {
-        $attributes = (new ReflectionClass($primitive))->getAttributes(self::class);
+        $attributes = new ReflectionClass($primitive)->getAttributes(self::class);
 
         if ($attributes === []) {
             return null;

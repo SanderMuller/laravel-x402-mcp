@@ -35,7 +35,7 @@ it('advertises x402/price under _meta for priced resources', function (): void {
     $request = new JsonRpcRequest(id: 1, method: 'resources/list', params: []);
 
     /** @var array<string, mixed> $result */
-    $result = (new X402ListResources())->handle($request, $context)->toArray()['result'];
+    $result = new X402ListResources()->handle($request, $context)->toArray()['result'];
 
     /** @var list<array<string, mixed>> $resources */
     $resources = $result['resources'];
@@ -59,7 +59,7 @@ it('does not attach _meta x402/price to free resources', function (): void {
     $request = new JsonRpcRequest(id: 1, method: 'resources/list', params: []);
 
     /** @var array<string, mixed> $result */
-    $result = (new X402ListResources())->handle($request, $context)->toArray()['result'];
+    $result = new X402ListResources()->handle($request, $context)->toArray()['result'];
 
     /** @var list<array<string, mixed>> $resources */
     $resources = $result['resources'];
@@ -93,7 +93,7 @@ it('includes payTo on resource price advertisement when overridden', function ()
     $request = new JsonRpcRequest(id: 1, method: 'resources/list', params: []);
 
     /** @var array<string, mixed> $result */
-    $result = (new X402ListResources())->handle($request, $context)->toArray()['result'];
+    $result = new X402ListResources()->handle($request, $context)->toArray()['result'];
 
     /** @var list<array<string, mixed>> $resources */
     $resources = $result['resources'];

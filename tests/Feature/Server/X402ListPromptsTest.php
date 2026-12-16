@@ -35,7 +35,7 @@ it('advertises x402/price under _meta for priced prompts', function (): void {
     $request = new JsonRpcRequest(id: 1, method: 'prompts/list', params: []);
 
     /** @var array<string, mixed> $result */
-    $result = (new X402ListPrompts())->handle($request, $context)->toArray()['result'];
+    $result = new X402ListPrompts()->handle($request, $context)->toArray()['result'];
 
     /** @var list<array<string, mixed>> $prompts */
     $prompts = $result['prompts'];
@@ -59,7 +59,7 @@ it('does not attach _meta x402/price to free prompts', function (): void {
     $request = new JsonRpcRequest(id: 1, method: 'prompts/list', params: []);
 
     /** @var array<string, mixed> $result */
-    $result = (new X402ListPrompts())->handle($request, $context)->toArray()['result'];
+    $result = new X402ListPrompts()->handle($request, $context)->toArray()['result'];
 
     /** @var list<array<string, mixed>> $prompts */
     $prompts = $result['prompts'];
@@ -91,7 +91,7 @@ it('includes payTo on prompt price advertisement when overridden', function (): 
     $request = new JsonRpcRequest(id: 1, method: 'prompts/list', params: []);
 
     /** @var array<string, mixed> $result */
-    $result = (new X402ListPrompts())->handle($request, $context)->toArray()['result'];
+    $result = new X402ListPrompts()->handle($request, $context)->toArray()['result'];
 
     /** @var list<array<string, mixed>> $prompts */
     $prompts = $result['prompts'];
