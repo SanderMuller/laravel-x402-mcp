@@ -5,6 +5,32 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.5.0 - 2026-12-16
+
+<!-- verified-sha: a033f6c893ad8d201ec24c99fce96eec25cf4307 -->
+
+## Breaking
+
+- Read [UPGRADING.md](https://github.com/SanderMuller/laravel-x402-mcp/blob/0.5.0/UPGRADING.md) before you upgrade. It has the steps for each change below.
+- Requires `laravel/mcp` `^1.2.1` and `laravel-x402` `^0.9.1`.
+- The buyer is charged after the tool, resource or prompt succeeds. A failed call is not charged. The charge can still fail after your handler ran, so avoid work in a paid handler that you cannot undo.
+- The price decides the token: `network: 'polygon'` asks for USDC on Polygon, not on Base. A symbol that is not in `x402.asset` or `x402.assets` is an error.
+- A pending payment, a replay and an unclear settlement no longer have `accepts`. They have `isError: true` and a `structuredContent.status` of `pending`, `delivered` or `unknown`. Check code that expects a 402 there.
+- A payment for another amount than the price is refused, also when your facilitator would accept it.
+- `ChallengeFactory` needs the `AssetRegistry` of `laravel-x402` as its second argument.
+
+## Added
+
+- An agent can finish a pending payment: it sends the same payment again and gets the first answer.
+
+## Fixed
+
+- Fixed a security problem: somebody could copy a settled payment from the blockchain and get the cached result of the buyer without paying, if they sent the same call with the same arguments. Affects every server with paid tools, resources or prompts on 0.2.0 to 0.4.1. There is no fix for 0.4.x, so upgrade to 0.5.0. Agents must now send the `extensions` of the 402 back to get a result a second time.
+- Fixed a retry after the payment expired asking for a new payment instead of returning the cached result.
+- Fixed a failed transaction asking for a new payment when the buyer may have been charged.
+
+**Full changelog:** https://github.com/SanderMuller/laravel-x402-mcp/compare/0.4.1...0.5.0
+
 ## 0.4.1 - 2026-12-16
 
 <!-- verified-sha: 01264b011d617362ffaff0cfddff2a243262fbc2 -->
