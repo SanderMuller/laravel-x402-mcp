@@ -133,6 +133,7 @@ Validation and authorization failures carry their own message. Any other excepti
 - **The facilitator does not answer the settle call.** The payment can have settled or not. The agent gets the same `status: "pending"` result, without a transaction, and your exception handler gets the error. When the agent sends the same payment again, the server settles it again and delivers the answer of the first call. If the facilitator then refuses the payment, for example because the nonce is used, the agent gets `status: "unknown"`.
 - **Streams.** Notifications go out before the payment settles. Do not put paid content in them.
 - **Slow handlers.** The payment must still be valid when the handler ends. Set `x402.max_timeout_seconds` higher than the longest run time.
+- **Long payments.** A payment that stays valid for more than 30 days is refused, because not every cache can remember its nonce for longer. A higher `x402.max_timeout_seconds` raises the limit.
 
 `#[Cacheable]` on a server (or a resource's `cacheable()`) emits client-facing cache hints. Do not mark a priced resource — or a server that hosts one — as `CacheScope::Public`: a paid result advertised as publicly cacheable can be replayed by intermediaries without payment.
 

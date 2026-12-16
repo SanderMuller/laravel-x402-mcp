@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use Carbon\CarbonImmutable;
 use Illuminate\Auth\Access\AuthorizationException;
+use Illuminate\Support\Facades\Date;
 use Illuminate\Support\Facades\Exceptions;
 use Laravel\Mcp\Exceptions\JsonRpcException;
 use Laravel\Mcp\Response;
@@ -406,6 +407,37 @@ it('refuses a payment that is not for the offer', function (string $method, arra
     'another asset' => [['asset' => '0x00000000000000000000000000000000000000aa'], '10000', 'invalid_payment_requirements'],
     'another recipient' => [['payTo' => '0x00000000000000000000000000000000000000aa'], '10000', 'invalid_payment_requirements'],
     'signed for less' => [[], '9999', 'invalid_exact_evm_payload_authorization_value_mismatch'],
+]);
+
+it('refuses a payment that stays valid for longer than a cache can remember it', function (string $method, int $validFor): void {
+    $facilitator = new LoggingFacilitator();
+    $payment = buildPaymentMeta('0x000000000000000000000000000000000000beef');
+    $payment['payload']['authorization']['validBefore'] = $validFor === PHP_INT_MAX ? PHP_INT_MAX : Date::now()->getTimestamp() + $validFor;
+
+    $frame = finalFrame(callScripted($method, static fn (): Response => Response::text('paid content'), $facilitator, $payment));
+
+    expect($facilitator->events)
+        ->toBeEmpty()
+        ->and($frame)->toHaveKey('result.isError', true)
+        ->toHaveKey('result.structuredContent.accepts')
+        ->and(json_encode($frame))->toContain('stays valid for too long', 'invalid_payload')
+        ->and(json_encode($frame))->not->toContain('paid content');
+})->with('gated methods')->with([
+    'just over 30 days' => [30 * 86400 + 5],
+    'as long as possible' => [PHP_INT_MAX],
+]);
+
+it('accepts a payment that stays valid for long enough', function (string $method, int $maxTimeout, int $validFor): void {
+    config()->set('x402.max_timeout_seconds', $maxTimeout);
+
+    $payment = buildPaymentMeta('0x000000000000000000000000000000000000beef');
+    $payment['payload']['authorization']['validBefore'] = Date::now()->getTimestamp() + $validFor;
+
+    expect(json_encode(finalFrame(callScripted($method, static fn (): Response => Response::text('paid content'), new LoggingFacilitator(), $payment))))
+        ->toContain('paid content');
+})->with('gated methods')->with([
+    'just under 30 days' => [60, 30 * 86400 - 60],
+    'the longer timeout of the offer' => [40 * 86400, 40 * 86400],
 ]);
 
 it('accepts the offer in another letter case', function (string $method): void {

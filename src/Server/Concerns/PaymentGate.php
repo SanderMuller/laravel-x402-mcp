@@ -56,6 +56,14 @@ trait PaymentGate
     private const string META_RESPONSE_KEY = 'x402/payment-response';
 
     /**
+     * The agent chooses how long its payment stays valid. Caches do not keep
+     * every lifetime: memcached reads more than 30 days as a date in 1970, so
+     * the nonce would be forgotten at once. `PaymentEnforcer` has the same
+     * limit for HTTP routes.
+     */
+    private const int MAX_NONCE_TTL_SECONDS = 30 * 86400;
+
+    /**
      * Set when the payment of the current call settled. Only a settled
      * answer may enter the idempotency cache, and the payload alone does not
      * show it: `ReadResource` / `GetPrompt` serializers emit no `isError`
@@ -149,7 +157,7 @@ trait PaymentGate
         try {
             $this->guardOffer($signature, $challenge);
             new ExactScheme()->verifyShape($signature, $challenge);
-            $this->guardReplay($signature);
+            $this->guardReplay($signature, $challenge);
         } catch (InvalidPaymentException $invalidPaymentException) {
             if ($invalidPaymentException->reason === ErrorReason::ReplayAttempt) {
                 return JsonRpcResponse::result($request->id, ($this->paymentRequiredSerializable())(
@@ -432,14 +440,16 @@ trait PaymentGate
 
     /**
      * Claim the payment's nonce against the shared store. Throws
-     * `InvalidPaymentException(ReplayAttempt)` on a duplicate.
+     * `InvalidPaymentException(ReplayAttempt)` on a duplicate, and
+     * `InvalidPaymentException(InvalidPayload)` when the payment stays valid
+     * for longer than the store can remember the nonce.
      *
      * Reads `from` / `nonce` / `validBefore` via
      * `$signature->authorization()` — the upstream `php-x402` 0.4
      * helper that hoists the EIP-3009 authorization-tuple extraction
      * out of inline `JsonReader` walks.
      */
-    private function guardReplay(PaymentSignature $signature): void
+    private function guardReplay(PaymentSignature $signature, PaymentRequired $offer): void
     {
         $auth = $signature->authorization();
 
@@ -452,6 +462,15 @@ trait PaymentGate
         }
 
         $ttl = max(60, $auth['validBefore'] - Date::now()->getTimestamp() + 30);
+
+        // A host that offers a longer timeout gets it. The hour is for buyers
+        // whose clock is ahead.
+        if ($ttl > max(self::MAX_NONCE_TTL_SECONDS, $offer->maxTimeoutSeconds + 3600)) {
+            throw InvalidPaymentException::with(
+                ErrorReason::InvalidPayload,
+                'The payment stays valid for too long. Sign it for the maxTimeoutSeconds of the offer.',
+            );
+        }
 
         if (! $this->nonceStore->claim($signature->network, $auth['from'], $auth['nonce'], $ttl)) {
             throw InvalidPaymentException::with(
