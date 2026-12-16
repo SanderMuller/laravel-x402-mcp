@@ -44,14 +44,13 @@ use X402\Support\JsonReader;
  *   - 402 challenges are not cached — retries must reprompt.
  *   - Streaming `Generator` responses are not cached — no atomic
  *     snapshot to rebuild.
- *   - Tool errors (`isError: true`) are not cached — a tool that
- *     errored on a settled payment may have transient state; retries
- *     deserve a fresh handler call. Callers gate this; the adapter
+ *   - Failed calls are not cached — they are not charged, and a retry
+ *     deserves a fresh handler call. Callers gate this; the adapter
  *     itself just stores whatever it's handed.
  */
 final readonly class PaidToolResponseCache
 {
-    public const DEFAULT_PREFIX = 'x402:idem:mcp:';
+    public const string DEFAULT_PREFIX = 'x402:idem:mcp:';
 
     private LoggerInterface $logger;
 

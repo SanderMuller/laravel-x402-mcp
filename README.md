@@ -7,7 +7,7 @@
 
 Gate [`laravel/mcp`](https://github.com/laravel/mcp) tools behind x402 stablecoin payments. Conformant with the x402 v2 MCP transport spec (`specs/transports-v2/mcp.md`).
 
-Bridge between [`sandermuller/laravel-x402`](https://github.com/sandermuller/laravel-x402) (^0.8) and `laravel/mcp` (^0.7.1 through ^1.0), on PHP 8.4+ and Laravel 12 or 13. Annotate paid tools with the `#[X402Price]` attribute. Agents include the signed payment payload in `params._meta["x402/payment"]` (JSON-RPC level — not an HTTP header). The advertised price travels back on `tools/list` / `resources/list` / `prompts/list` via `_meta["x402/price"]`.
+Bridge between [`sandermuller/laravel-x402`](https://github.com/sandermuller/laravel-x402) (^0.8) and `laravel/mcp` (^1.2.1), on PHP 8.4+ and Laravel 12 or 13. Annotate paid tools with the `#[X402Price]` attribute. Agents include the signed payment payload in `params._meta["x402/payment"]` (JSON-RPC level — not an HTTP header). The advertised price travels back on `tools/list` / `resources/list` / `prompts/list` via `_meta["x402/price"]`.
 
 ## Install
 
@@ -43,7 +43,7 @@ final class FetchPremiumData extends Tool
 
     public function handle(Request $request): Response
     {
-        // Runs only after payment is settled.
+        // Runs after the payment is verified. The buyer pays only when this succeeds.
         return Response::json(['data' => '...']);
     }
 }
@@ -58,7 +58,7 @@ final class FetchPremiumData extends Tool
 ### 2. Wire the gating method handlers on your Server
 
 ```php
-use Laravel\Mcp\Server\Server;
+use Laravel\Mcp\Server;
 use X402\Laravel\Mcp\Server\Concerns\WithX402Payment;
 
 final class MyMcpServer extends Server
@@ -112,35 +112,25 @@ Differences from tool gating:
 
 1. Looks up the invoked tool, checks for `#[X402Price]`.
 2. If unpriced — passes through to the standard `CallTool`.
-3. If priced — reads `params._meta["x402/payment"]` for the signed payload, verifies + settles via the bound `FacilitatorClient`, then runs the tool.
-4. On success, injects `result._meta["x402/payment-response"]` with the settlement receipt.
-5. On any failure, returns a tool result with `isError: true` + `structuredContent: PaymentRequired` + `content[0].text` (JSON-stringified).
+3. If priced — reads `params._meta["x402/payment"]` for the signed payload, verifies it via the bound `FacilitatorClient`, then runs the tool.
+4. If the tool succeeds — settles the payment and injects `result._meta["x402/payment-response"]` with the settlement receipt.
+5. If the payment is missing, refused or not settled, returns a tool result with `isError: true` + `structuredContent: PaymentRequired` + `content[0].text` (JSON-stringified).
 
 The replay store from `laravel-x402` is reused — concurrent requests with the same authorization are rejected before hitting the facilitator.
 
-### Post-settle handler failure
+### When the buyer is charged
 
-Settlement happens *before* the tool, resource or prompt runs. If the handler throws after the facilitator has settled, the payment has already moved on-chain and is not refundable from this layer. **The settlement receipt always lands on the response** — every `Throwable` thrown by the gated tool, resource or prompt (synchronous or mid-stream in a generator) is caught, returned as an error result, and stamped with `result._meta["x402/payment-response"]` so agents can prove the payment settled even when delivery failed. Validation and authorization failures carry their own message; any other exception is reported through the application's exception handler and replaced with a generic string unless `app.debug` is on. A post-settle failure is never written to the idempotent-response cache, so a retry is never served a stored failure as though it had succeeded. Two exceptions to the receipt guarantee:
+The payment settles after the tool, resource or prompt succeeds, and before the result goes out. A failed call is not charged, and its result carries no receipt. A call fails when the handler throws, returns or streams a `Response::error(...)`, or returns a result that cannot be encoded as JSON. The results of `resources/read` and `prompts/get` have no `isError` field, so there the missing receipt is the sign of a failed call.
 
-- `JsonRpcException` — a handler that throws this is signalling an explicit transport-level protocol error; it surfaces as a JSON-RPC error envelope, not a result envelope, and carries no receipt.
-- The agent disconnects mid-stream — the receipt was generated but never reached the wire. The on-chain settlement stands, and since the failed call was not cached, the retry re-prompts for payment rather than replaying a stored result.
+Validation and authorization failures carry their own message. Any other exception is reported through the application's exception handler and replaced with a generic string unless `app.debug` is on.
 
-On `laravel/mcp` 1.0+, `#[Cacheable]` on a server (or a resource's `cacheable()`) emits client-facing cache hints. Do not mark a priced resource — or a server that hosts one — as `CacheScope::Public`: a paid result advertised as publicly cacheable can be replayed by intermediaries without payment.
+- **Retry after a failed call.** The server accepts each signed payment once, so the agent must sign a new payment. A retry with the old one gets `replay_attempt`.
+- **The settlement is refused.** The agent gets the 402 envelope and not the result, but the handler has already run. Avoid work in a paid handler that you cannot undo.
+- **The facilitator does not answer the settle call.** The agent gets a JSON-RPC error. The payment can still have settled.
+- **Streams.** Notifications go out before the payment settles. Do not put paid content in them.
+- **Slow handlers.** The payment must still be valid when the handler ends. Set `x402.max_timeout_seconds` higher than the longest run time.
 
-This ordering is by design: the x402 settle is the canonical proof of payment, and the spec requires it to be observable independently of tool execution. If your tool needs transactional "execute-or-refund" semantics, do the work in two steps — settle the user into a credit balance first, debit on successful execution — rather than relying on this layer.
-
-## Wire format
-
-Per [`specs/transports-v2/mcp.md`](https://github.com/coinbase/x402/blob/main/specs/transports-v2/mcp.md):
-
-| Direction | Location | Shape |
-|---|---|---|
-| Client → Server (payment) | `params._meta["x402/payment"]` | `PaymentPayload` v2 envelope |
-| Server → Client (settled) | `result._meta["x402/payment-response"]` | `{success, transaction, network, payer}` |
-| Server → Client (required) | `result.structuredContent` + `result.content[0].text` + `result.isError = true` | `PaymentRequired` |
-| Server → Client (advertised) | `_meta["x402/price"]` on each item of `tools/list` / `resources/list` / `prompts/list` | `{amount, asset, network[, payTo]}` |
-
-The same `_meta["x402/payment"]` / `_meta["x402/payment-response"]` envelope and the same 402 challenge shape apply to `resources/read` and `prompts/get` — the gating mirrors `tools/call` 1:1, only the challenge resource URI differs (resources use the request URI verbatim; prompts use `mcp://prompt/{name}`).
+`#[Cacheable]` on a server (or a resource's `cacheable()`) emits client-facing cache hints. Do not mark a priced resource — or a server that hosts one — as `CacheScope::Public`: a paid result advertised as publicly cacheable can be replayed by intermediaries without payment.
 
 The HTTP-level `PAYMENT-SIGNATURE` / `PAYMENT-RESPONSE` headers used by the x402 HTTP transport are **NOT** used in MCP — payment travels at the JSON-RPC layer, inside the request/response body.
 
@@ -152,7 +142,7 @@ How it works:
 
 1. Before claiming the nonce, the handler computes a `CacheScope` (`tools/call|mcp://tool/{name}|sha256(canonical_args)` etc.) and looks up a cached response keyed by `(scope, signature)`.
 2. On HIT: rebuild the cached `JsonRpcResponse` with the new request's `id` and return it. No facilitator round-trip, no nonce burn.
-3. On MISS: claim the nonce, settle, run the primitive, store the result under `(scope, signature)`, return.
+3. On MISS: claim the nonce, verify, run the primitive, settle, store the result under `(scope, signature)`, return.
 
 What's pinned in the key:
 
@@ -162,8 +152,8 @@ What's pinned in the key:
 What's NOT cached:
 
 - **402 challenges** — every retry must reprompt for payment.
-- **Streaming responses** (`Generator` returns) — there's no atomic snapshot to replay.
-- **Tool / resource / prompt errors** — both an explicit `isError: true` payload and any call whose handler threw after settlement. Such a primitive may have transient state, so retries deserve a fresh handler call. The thrown-handler case is tracked separately because the `resources/read` and `prompts/get` serializers emit no `isError` key.
+- **Streaming responses** (`Generator` returns) — there's no atomic snapshot to replay. If the connection drops after the settlement and before the last frame arrives, the payment stands and a retry gets `replay_attempt`.
+- **Failed calls** — they are not charged, so there is no paid result to replay.
 - **Sub-second concurrent retries** — the lookup-then-claim ordering does not eliminate retry storms. Two retries within milliseconds can both miss the lookup; one wins `guardReplay`, the other gets `replay_attempt`. Real MCP transports rarely fire sub-second retries (HTTP/2 retry policies and stdio reuse a single in-flight call), so the gap is mostly theoretical. Revisit with a pending-reservation pattern if a production deployment surfaces a real complaint.
 
 Configuration. The cache-store name and TTL are shared with `laravel-x402`'s HTTP middleware (one knob across both transports); the cache prefix is MCP-namespaced so HTTP and JSON-RPC consumers can co-exist on a shared Redis without colliding.

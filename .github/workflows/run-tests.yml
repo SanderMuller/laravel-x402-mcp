@@ -43,30 +43,12 @@ jobs:
         php: ['8.4']
         laravel: ['13.*']
         stability: [prefer-lowest, prefer-stable]
-        # Newest supported laravel/mcp on the full PHP x stability grid; the
-        # older supported minors get one cell each below (see `include`).
-        mcp: ['^1.0']
+        # prefer-lowest installs 1.2.1, the oldest version without a known
+        # security advisory. prefer-stable installs the newest one.
+        mcp: ['^1.2.1']
         include:
           - laravel: '13.*'
             testbench: '11.*'
-          # One cell per older supported laravel/mcp minor. 0.7.1 is the
-          # floor: 0.7.0 still had the pre-relocation
-          # `Laravel\Mcp\Server\Transport\*` namespace.
-          - php: '8.4'
-            laravel: '13.*'
-            testbench: '11.*'
-            stability: prefer-stable
-            mcp: '^0.7.1'
-          - php: '8.4'
-            laravel: '13.*'
-            testbench: '11.*'
-            stability: prefer-stable
-            mcp: '^0.8'
-          - php: '8.4'
-            laravel: '13.*'
-            testbench: '11.*'
-            stability: prefer-stable
-            mcp: '^0.9'
 
     name: P${{ matrix.php }} - L${{ matrix.laravel }} - MCP ${{ matrix.mcp }} - ${{ matrix.stability }}
 
@@ -87,12 +69,7 @@ jobs:
           echo "::add-matcher::${{ runner.tool_cache }}/php.json"
           echo "::add-matcher::${{ runner.tool_cache }}/phpunit.json"
 
-      # Composer refuses a laravel/mcp version with a known security advisory, so
-      # the older versions need this. Projects that already have one still get
-      # this package.
       - name: Install dependencies
-        env:
-          COMPOSER_NO_SECURITY_BLOCKING: ${{ matrix.mcp != '^1.0' && '1' || '0' }}
         run: |
           composer require "laravel/framework:${{ matrix.laravel }}" "orchestra/testbench:${{ matrix.testbench }}" "laravel/mcp:${{ matrix.mcp }}" --no-interaction --no-update
           composer update --${{ matrix.stability }} --prefer-dist --no-interaction

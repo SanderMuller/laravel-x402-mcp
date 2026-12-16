@@ -22,7 +22,7 @@
         "php": "^8.4",
         "illuminate/contracts": "^12.0|^13.0",
         "illuminate/support": "^12.0|^13.0",
-        "laravel/mcp": "^0.7.1|^0.8|^0.9|^1.0",
+        "laravel/mcp": "^1.2.1",
         "sandermuller/laravel-x402": "^0.8"
     },
     "require-dev": {

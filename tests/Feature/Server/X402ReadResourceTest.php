@@ -1,8 +1,6 @@
 <?php
 
 declare(strict_types=1);
-
-use Illuminate\Auth\Access\AuthorizationException;
 use Laravel\Mcp\Request as McpRequest;
 use Laravel\Mcp\Response;
 use Laravel\Mcp\Schema\Implementation;
@@ -11,7 +9,6 @@ use Laravel\Mcp\Server\Resource;
 use Laravel\Mcp\Server\ServerContext;
 use Laravel\Mcp\Support\UriTemplate;
 use Laravel\Mcp\Transport\JsonRpcRequest;
-use Laravel\Mcp\Transport\JsonRpcResponse;
 use X402\Facilitator\DiscoveryPage;
 use X402\Facilitator\DiscoveryQuery;
 use X402\Facilitator\FacilitatorClient;
@@ -304,130 +301,13 @@ it('preserves HasUriTemplate variable binding under x402 gating — uses parent:
 });
 
 #[X402Price(amount: '0.01', asset: 'USDC', network: 'base')]
-final class PaidStreamingThrowsRuntimeResource extends Resource
-{
-    protected string $uri = 'mcp://test/paid-streaming-throws-runtime-resource';
-
-    public function description(): string
-    {
-        return 'Paid streaming resource that yields one notification then throws RuntimeException — the wrapper stamps the receipt on the terminal frame.';
-    }
-
-    /**
-     * @return Generator<int, Response>
-     */
-    public function handle(): Generator
-    {
-        yield Response::notification('progress', ['percent' => 50]);
-
-        throw new RuntimeException('mid-stream generic resource failure');
-    }
-}
-
-it('stamps the receipt on the terminal frame when the resource throws a generic Throwable mid-stream', function (): void {
-    config()->set('app.debug', true);
-
-    // All three gated handlers wrap the primitive's iterable via
-    // `PaymentGate::wrapStreamingForReceipt`, so a settled payment always
-    // emits settlement proof — the README "post-settle failure" guarantee.
-    // The wrapper also makes this version-independent: laravel/mcp <= 0.9
-    // only catches Auth/Authn/Validation inside `toJsonRpcStreamedResponse`,
-    // while >= 1.0 catches every Throwable and rewrites the message to
-    // 'An internal server error occurred.' outside debug mode.
-    $rpcRequest = makeReadResourceRequest('mcp://test/paid-streaming-throws-runtime-resource', [
-        '_meta' => ['x402/payment' => buildPaymentMeta('0x000000000000000000000000000000000000beef')],
-    ]);
-
-    $generator = makeReadResource()->handle(
-        $rpcRequest,
-        makeResourceContext([new PaidStreamingThrowsRuntimeResource()]),
-    );
-
-    expect($generator)->toBeInstanceOf(Generator::class);
-
-    /** @var Generator<int, JsonRpcResponse> $generator */
-    $frames = iterator_to_array($generator, preserve_keys: false);
-
-    expect($frames)->toHaveCount(2);
-
-    $terminal = $frames[1]->toArray();
-
-    /** @var array<string, mixed> $result */
-    $result = $terminal['result'];
-
-    /** @var array<string, mixed> $meta */
-    $meta = $result['_meta'];
-    expect($meta['x402/payment-response'] ?? null)->toBe(expectedReceipt());
-});
-
-#[X402Price(amount: '0.01', asset: 'USDC', network: 'base')]
-final class PaidStreamingThrowsAuthResource extends Resource
-{
-    protected string $uri = 'mcp://test/paid-streaming-throws-auth-resource';
-
-    public function description(): string
-    {
-        return 'Paid streaming resource that yields one notification then throws AuthorizationException — exercises the vendor-caught path.';
-    }
-
-    /**
-     * @return Generator<int, Response>
-     */
-    public function handle(): Generator
-    {
-        yield Response::notification('progress', ['percent' => 50]);
-
-        throw new AuthorizationException('mid-stream auth fail');
-    }
-}
-
-it('stamps the receipt on the terminal error frame for vendor-caught mid-stream AuthorizationException (pins shared streamingSerializable contract)', function (): void {
-    // Codex-flagged regression surface: the refactor moved receipt
-    // stamping into PaymentGate::streamingSerializable. If the closure
-    // capture or self::META_RESPONSE_KEY constant lookup drifted,
-    // receipt delivery would silently break for the Auth/Authn/Validation
-    // path that vendor toJsonRpcStreamedResponse catches and re-emits as
-    // a terminal error frame. Pin the wire shape here so a future trait
-    // edit can't break it without a test failure.
-    $rpcRequest = makeReadResourceRequest('mcp://test/paid-streaming-throws-auth-resource', [
-        '_meta' => ['x402/payment' => buildPaymentMeta('0x000000000000000000000000000000000000beef')],
-    ]);
-
-    $generator = makeReadResource()->handle(
-        $rpcRequest,
-        makeResourceContext([new PaidStreamingThrowsAuthResource()]),
-    );
-
-    expect($generator)->toBeInstanceOf(Generator::class);
-
-    /** @var Generator<int, JsonRpcResponse> $generator */
-    $frames = iterator_to_array($generator, preserve_keys: false);
-
-    // Two frames: progress notification + terminal frame.
-    expect($frames)->toHaveCount(2);
-
-    // Terminal frame: the receipt MUST be present in `_meta`. Vendor
-    // `ReadResource::serializable` produces `{contents: [...]}` without
-    // an `isError` key, so we assert the receipt itself rather than
-    // envelope-shape fields the parent serializer never emits.
-    $terminal = $frames[1]->toArray();
-
-    /** @var array<string, mixed> $result */
-    $result = $terminal['result'];
-
-    /** @var array<string, mixed> $meta */
-    $meta = $result['_meta'];
-    expect($meta['x402/payment-response'] ?? null)->toBe(expectedReceipt());
-});
-
-#[X402Price(amount: '0.01', asset: 'USDC', network: 'base')]
 final class PaidSyncThrowsRuntimeResource extends Resource
 {
     protected string $uri = 'mcp://test/paid-sync-throws-runtime-resource';
 
     public function description(): string
     {
-        return 'Paid resource that throws a generic RuntimeException synchronously after settle.';
+        return 'Paid resource that throws a generic RuntimeException synchronously.';
     }
 
     public function handle(): Response
@@ -435,31 +315,6 @@ final class PaidSyncThrowsRuntimeResource extends Resource
         throw new RuntimeException('sync generic resource failure');
     }
 }
-
-it('stamps the receipt when a settled resource throws a generic Throwable synchronously', function (): void {
-    config()->set('app.debug', true);
-
-    // `PaymentGate::invokeForReceipt` normalises every non-JsonRpcException
-    // failure into an error result, so settlement proof survives a
-    // post-settle handler failure on the synchronous path as well.
-    $rpcRequest = makeReadResourceRequest('mcp://test/paid-sync-throws-runtime-resource', [
-        '_meta' => ['x402/payment' => buildPaymentMeta('0x000000000000000000000000000000000000beef')],
-    ]);
-
-    $response = makeReadResource()->handle(
-        $rpcRequest,
-        makeResourceContext([new PaidSyncThrowsRuntimeResource()]),
-    );
-
-    expect($response)->not->toBeInstanceOf(Generator::class);
-
-    /** @var array<string, mixed> $result */
-    $result = $response->toArray()['result'];
-
-    /** @var array<string, mixed> $meta */
-    $meta = $result['_meta'];
-    expect($meta['x402/payment-response'] ?? null)->toBe(expectedReceipt());
-});
 
 #[X402Price(amount: '0.01', asset: 'USDC', network: 'base')]
 final class PaidCountingThrowsResource extends Resource
@@ -481,13 +336,13 @@ final class PaidCountingThrowsResource extends Resource
     }
 }
 
-it('does not cache a post-settle failure — the result is never replayed as a success', function (): void {
+it('does not cache a failed call — the result is never replayed as a success', function (): void {
     // `ReadResource::serializable` emits `{contents: [...]}` with no
     // `isError` key, so the cache-store guard cannot tell a failed paid read
     // from a successful one by payload shape alone. `PaymentGate` tracks the
-    // failure explicitly; without that, the settled-but-failed read would be
-    // frozen into the idempotency cache and handed to every later retry of
-    // that authorization as though it had succeeded.
+    // settlement explicitly; without that, the failed read would be frozen
+    // into the idempotency cache and handed to every later retry of that
+    // authorization as though it had succeeded.
     //
     // With the failure uncached, the retry falls through to the replay guard
     // and gets a fresh 402 — the same shape a failed paid `tools/call`
@@ -496,6 +351,12 @@ it('does not cache a post-settle failure — the result is never replayed as a s
 
     $payment = buildPaymentMeta('0x000000000000000000000000000000000000beef');
     $handler = makeReadResource();
+
+    // A settled call on the same instance must not mark the failed one as settled.
+    $handler->handle(
+        makeReadResourceRequest('mcp://test/paid-echo', ['_meta' => ['x402/payment' => buildPaymentMeta('0x000000000000000000000000000000000000beef')]]),
+        makeResourceContext([new PaidEchoResource()]),
+    );
 
     $first = $handler->handle(
         makeReadResourceRequest('mcp://test/paid-counting-throws-resource', ['_meta' => ['x402/payment' => $payment]]),
@@ -520,7 +381,7 @@ it('does not cache a post-settle failure — the result is never replayed as a s
         ->and($secondResult['structuredContent']['x402Version'] ?? null)->toBe(2);
 });
 
-it('hides the exception message of a post-settle failure when app.debug is off', function (): void {
+it('hides the exception message of a failed call when app.debug is off', function (): void {
     // laravel/mcp 1.0 reports-and-redacts non-auth exceptions outside debug
     // mode. The unified catch must do the same, or a paid call would turn
     // internal exception text into wire output.
@@ -539,11 +400,4 @@ it('hides the exception message of a post-settle failure when app.debug is off',
 
     expect($encoded)->not->toContain('sync generic resource failure')
         ->and($encoded)->toContain('An internal server error occurred.');
-
-    /** @var array<string, mixed> $result */
-    $result = $response->toArray()['result'];
-
-    /** @var array<string, mixed> $meta */
-    $meta = $result['_meta'];
-    expect($meta['x402/payment-response'] ?? null)->toBe(expectedReceipt());
 });

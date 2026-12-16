@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace X402\Laravel\Mcp\Server\Methods;
 
+use Closure;
 use Generator;
 use Illuminate\Container\Container;
 use InvalidArgumentException;
@@ -17,7 +18,6 @@ use Laravel\Mcp\Server\ServerContext;
 use Laravel\Mcp\Transport\JsonRpcRequest;
 use Laravel\Mcp\Transport\JsonRpcResponse;
 use X402\Facilitator\FacilitatorClient;
-use X402\Facilitator\SettleResult;
 use X402\Laravel\Mcp\Attributes\X402Price;
 use X402\Laravel\Mcp\Server\Cache\CacheScope;
 use X402\Laravel\Mcp\Server\Cache\PaidToolResponseCache;
@@ -45,7 +45,7 @@ use X402\Replay\NonceStoreContract;
  * otherwise every 402 challenge for a paid prompt becomes a
  * JSON-RPC protocol-level `-32603`.
  *
- * **Prompt invocation:** `runPromptWithReceipt` invokes the prompt
+ * **Prompt invocation:** `runPrompt` invokes the prompt
  * via `Container::call([$prompt, 'handle'])`, mirroring vendor
  * `GetPrompt::handle:41` exactly. Prompts have no `HasUriTemplate`
  * or `AppResource` analogue, so the bare container call is the
@@ -56,20 +56,8 @@ use X402\Replay\NonceStoreContract;
  * the prompt name (prompts are name-addressed, not URI-addressed
  * like resources).
  *
- * **Catch-set deviation from vendor parent:** this handler routes the
- * prompt through `PaymentGate::invokeForReceipt`, which turns every
- * Throwable except `JsonRpcException` into an error result carrying the
- * receipt. Vendor's own catch set moved across minors (<= 0.9 caught
- * `ValidationException` here, >= 1.0 catches every Throwable in
- * `callHandler`); owning it keeps the settled-payment behaviour
- * identical on all of them.
- *
- * **Streaming receipts:** like `X402CallTool`, this handler wraps the
- * primitive's iterable via `wrapStreamingForReceipt`, so a settled
- * payment always emits `result._meta["x402/payment-response"]` — even
- * when the handler throws mid-stream. Vendor's streaming catch set
- * changed across `laravel/mcp` minors; the wrapper makes the receipt
- * guarantee independent of it.
+ * **Charge order:** see `X402CallTool`. A prompt that throws, or that
+ * returns an error, is not charged and its result carries no receipt.
  */
 final class X402GetPrompt extends GetPrompt implements Errable
 {
@@ -98,7 +86,7 @@ final class X402GetPrompt extends GetPrompt implements Errable
             $request,
             $prompt,
             scopeFor: fn (Prompt $p): CacheScope => CacheScope::forPromptGet($p->name(), $this->arguments($request)),
-            runWithReceipt: fn (Prompt $p, SettleResult $s): Generator|JsonRpcResponse => $this->runPromptWithReceipt($request, $p, $s),
+            runPrimitive: fn (Prompt $p, Closure $settleAfter): Generator|JsonRpcResponse => $this->runPrompt($request, $p, $settleAfter),
             buildChallenge: fn (X402Price $price, Prompt $p): PaymentRequired => $this->challenges->build(
                 $price,
                 // Prompts are name-addressed; synthesise an `mcp://prompt/{name}`
@@ -123,31 +111,21 @@ final class X402GetPrompt extends GetPrompt implements Errable
     }
 
     /**
-     * @return Generator<int, JsonRpcResponse>|JsonRpcResponse
+     * @param  Closure(callable(ResponseFactory): array<string, mixed>): (callable(ResponseFactory): array<string, mixed>)  $settleAfter
+     * @return Generator<mixed, JsonRpcResponse>|JsonRpcResponse
      */
-    private function runPromptWithReceipt(JsonRpcRequest $request, Prompt $prompt, SettleResult $settle): Generator|JsonRpcResponse
+    private function runPrompt(JsonRpcRequest $request, Prompt $prompt, Closure $settleAfter): Generator|JsonRpcResponse
     {
         // Mirrors vendor `GetPrompt::handle` line 41 exactly — a bare
         // `Container::call([$prompt, 'handle'])`. Prompts have no template
         // / app-resource setup, so the parent's invocation IS just this.
         // @phpstan-ignore-next-line argument.type — same shape as vendor GetPrompt
-        $response = $this->invokeForReceipt(fn (): mixed => Container::getInstance()->call([$prompt, 'handle']));
-
-        $receipt = $this->buildReceipt($settle);
+        $response = $this->runHandler(fn (): mixed => Container::getInstance()->call([$prompt, 'handle']));
+        $serializable = $settleAfter($this->serializable($prompt));
 
         if (is_iterable($response)) {
-            // Wrapped exactly like X402CallTool: a settled payment always
-            // emits its receipt, even when the prompt throws mid-stream.
-            // Vendor's own catch set differs between laravel/mcp minors
-            // (<= 0.9 catches Auth/Authn/Validation, >= 1.0 catches every
-            // Throwable), so the wrapper is what keeps the receipt
-            // guarantee version-independent.
             /** @var iterable<Response|ResponseFactory|string> $response */
-            return $this->toJsonRpcStreamedResponse(
-                $request,
-                $this->wrapStreamingForReceipt($response),
-                $this->streamingSerializable($this->serializable($prompt), $receipt),
-            );
+            return $this->toJsonRpcStreamedResponse($request, $response, $serializable);
         }
 
         if ($response instanceof ResponseFactory) {
@@ -158,8 +136,6 @@ final class X402GetPrompt extends GetPrompt implements Errable
             $factory = new ResponseFactory(Response::error('Prompt returned unexpected response type.'));
         }
 
-        $factory->withMeta(self::META_RESPONSE_KEY, $receipt);
-
-        return $this->toJsonRpcResponse($request, $factory, $this->serializable($prompt));
+        return $this->toJsonRpcResponse($request, $factory, $serializable);
     }
 }

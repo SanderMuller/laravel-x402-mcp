@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace X402\Laravel\Mcp\Server\Methods;
 
+use Closure;
 use Generator;
 use Illuminate\Container\Container;
 use Laravel\Mcp\Response;
@@ -15,7 +16,6 @@ use Laravel\Mcp\Server\Tool;
 use Laravel\Mcp\Transport\JsonRpcRequest;
 use Laravel\Mcp\Transport\JsonRpcResponse;
 use X402\Facilitator\FacilitatorClient;
-use X402\Facilitator\SettleResult;
 use X402\Laravel\Mcp\Attributes\X402Price;
 use X402\Laravel\Mcp\Server\Cache\CacheScope;
 use X402\Laravel\Mcp\Server\Cache\PaidToolResponseCache;
@@ -50,26 +50,20 @@ use X402\Replay\NonceStoreContract;
  * a tool result with `isError: true`. JSON-RPC errors stay reserved for
  * actual protocol violations.
  *
- * **Idempotency note:** the nonce is claimed BEFORE the facilitator
- * settles. Concurrent attack requests with the same authorization are
- * rejected without hitting the facilitator. If the facilitator's settle
+ * **Idempotency note:** the nonce is claimed BEFORE the tool runs.
+ * Concurrent attack requests with the same authorization are rejected
+ * without hitting the facilitator. If the tool or the facilitator's settle
  * fails after the claim, the nonce is burned and the user must
  * regenerate.
  *
- * **Receipt guarantee:** like `X402ReadResource` and `X402GetPrompt`,
- * this handler routes the tool through `PaymentGate::invokeForReceipt`
- * (synchronous path) and `PaymentGate::wrapStreamingForReceipt`
- * (iterables), so a settled payment always emits its receipt — even when
- * the tool throws. Only `JsonRpcException` escapes, as a transport-level
- * protocol error. Owning the catch here also makes the behaviour
- * independent of vendor drift: `laravel/mcp` <= 0.9 caught
- * Auth/Authn/Validation around its own dispatch, >= 1.0 catches every
- * Throwable and rewrites the message outside debug mode.
+ * **Charge order:** like `X402ReadResource` and `X402GetPrompt`, this
+ * handler settles after the tool succeeded and before the result goes out
+ * (`PaymentGate::settleAfterSuccess`). A tool that throws, or that returns
+ * an error, is not charged and its result carries no receipt.
  *
- * **Version note:** `CallTool` dropped `InteractsWithResponses` and
- * `serializable()` in 1.0 (both moved to `Server\ToolInvoker`), so this
- * class composes the trait and declares the serializer itself. That is
- * valid on every supported minor.
+ * **Serializer:** `CallTool` leaves the response handling to
+ * `Server\ToolInvoker`, so this class composes `InteractsWithResponses`
+ * and declares the serializer itself.
  */
 final class X402CallTool extends CallTool
 {
@@ -95,7 +89,7 @@ final class X402CallTool extends CallTool
             $request,
             $tool,
             scopeFor: fn (Tool $t): CacheScope => CacheScope::forToolCall($t->name(), $this->arguments($request)),
-            runWithReceipt: fn (Tool $t, SettleResult $s): Generator|JsonRpcResponse => $this->runToolWithReceipt($request, $t, $s),
+            runPrimitive: fn (Tool $t, Closure $settleAfter): Generator|JsonRpcResponse => $this->runTool($request, $t, $settleAfter),
             buildChallenge: fn (X402Price $p, Tool $t): PaymentRequired => $this->challenges->build(
                 $p,
                 'mcp://tool/' . $t->name(),
@@ -106,10 +100,8 @@ final class X402CallTool extends CallTool
     }
 
     /**
-     * Mirrors the tool-result serializer that laravel/mcp keeps in
-     * `CallTool` (<= 0.9) and in `Server\ToolInvoker` (>= 1.0). Declaring
-     * it here keeps one handler valid across both layouts — the parent no
-     * longer exposes it on 1.0.
+     * Mirrors the tool-result serializer of `Server\ToolInvoker`, which the
+     * parent does not expose.
      *
      * @return callable(ResponseFactory): array<string, mixed>
      */
@@ -139,41 +131,17 @@ final class X402CallTool extends CallTool
     }
 
     /**
-     * @return Generator<int, JsonRpcResponse>|JsonRpcResponse
+     * @param  Closure(callable(ResponseFactory): array<string, mixed>): (callable(ResponseFactory): array<string, mixed>)  $settleAfter
+     * @return Generator<mixed, JsonRpcResponse>|JsonRpcResponse
      */
-    private function runToolWithReceipt(JsonRpcRequest $request, Tool $tool, SettleResult $settle): Generator|JsonRpcResponse
+    private function runTool(JsonRpcRequest $request, Tool $tool, Closure $settleAfter): Generator|JsonRpcResponse
     {
-        // Replicates the parent's runtime call so we can wrap the response
-        // before serialisation. `invokeForReceipt` turns every failure
-        // (except JsonRpcException) into an error result, so a settled
-        // payment always carries its receipt.
-        $response = $this->invokeForReceipt(fn (): mixed => Container::getInstance()->call([$tool, 'handle']));
-
-        $receipt = $this->buildReceipt($settle);
+        $response = $this->runHandler(fn (): mixed => Container::getInstance()->call([$tool, 'handle']));
+        $serializable = $settleAfter($this->serializable($tool));
 
         if (is_iterable($response)) {
-            // Streamed responses: the receipt rides on the terminal frame
-            // because `toJsonRpcStreamedResponse` invokes `$serializable`
-            // exactly once on the final `toJsonRpcResponse` call (see vendor
-            // `Concerns/InteractsWithResponses.php:88`). `streamingSerializable`
-            // wraps the parent's serializer to set `_meta["x402/payment-response"]`
-            // on the factory before delegating.
-            //
-            // `wrapStreamingForReceipt` sits between the tool's iterable and
-            // the upstream streaming method. It catches every Throwable from
-            // iteration (except JsonRpcException, which is a transport-level
-            // signal that must propagate as a JSON-RPC error envelope) and
-            // yields a terminal Response::error so the upstream's terminal
-            // toJsonRpcResponse still runs streamingSerializable and stamps
-            // the receipt. Settled payments always emit settlement proof,
-            // mirroring the non-streaming branch above and the README's
-            // "Post-settle tool failure" guarantee.
             /** @var iterable<Response|ResponseFactory|string> $response */
-            return $this->toJsonRpcStreamedResponse(
-                $request,
-                $this->wrapStreamingForReceipt($response),
-                $this->streamingSerializable($this->serializable($tool), $receipt),
-            );
+            return $this->toJsonRpcStreamedResponse($request, $response, $serializable);
         }
 
         if ($response instanceof ResponseFactory) {
@@ -186,9 +154,7 @@ final class X402CallTool extends CallTool
             $factory = new ResponseFactory(Response::error('Tool returned unexpected response type.'));
         }
 
-        $factory->withMeta(self::META_RESPONSE_KEY, $receipt);
-
-        return $this->toJsonRpcResponse($request, $factory, $this->serializable($tool));
+        return $this->toJsonRpcResponse($request, $factory, $serializable);
     }
 
     private function resolveTool(JsonRpcRequest $request, ServerContext $context): ?Tool

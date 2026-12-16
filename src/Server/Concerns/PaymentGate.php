@@ -6,18 +6,11 @@ namespace X402\Laravel\Mcp\Server\Concerns;
 
 use Closure;
 use Generator;
-use Illuminate\Auth\Access\AuthorizationException;
-use Illuminate\Auth\AuthenticationException;
-use Illuminate\Container\Container;
-use Illuminate\Contracts\Config\Repository as ConfigRepository;
-use Illuminate\Contracts\Debug\ExceptionHandler;
 use Illuminate\Support\Facades\Date;
-use Illuminate\Validation\ValidationException;
 use Laravel\Mcp\Exceptions\JsonRpcException;
 use Laravel\Mcp\Response;
 use Laravel\Mcp\ResponseFactory;
 use Laravel\Mcp\Server\Primitive;
-use Laravel\Mcp\Support\ValidationMessages;
 use Laravel\Mcp\Transport\JsonRpcRequest;
 use Laravel\Mcp\Transport\JsonRpcResponse;
 use Throwable;
@@ -39,8 +32,7 @@ use X402\Schemes\Evm\ExactScheme;
  * `laravel/mcp` parent (`CallTool`, `ReadResource`, `GetPrompt`); a
  * shared base can't sit between them and the parent. A trait composes
  * with the existing inheritance chain and lets each handler keep its
- * primitive-specific bits (challenge URI synthesis, run-with-receipt
- * dispatch).
+ * primitive-specific bits (challenge URI synthesis, handler dispatch).
  *
  * **Required host shape.** Hosts using this trait must declare:
  *
@@ -56,35 +48,33 @@ use X402\Schemes\Evm\ExactScheme;
  */
 trait PaymentGate
 {
-    private const META_REQUEST_KEY = 'x402/payment';
+    private const string META_REQUEST_KEY = 'x402/payment';
 
-    private const META_RESPONSE_KEY = 'x402/payment-response';
+    private const string META_RESPONSE_KEY = 'x402/payment-response';
 
     /**
-     * Set when the settled primitive's handler threw. The result still
-     * carries the receipt, but it must never enter the idempotency cache:
-     * `ReadResource` / `GetPrompt` serializers emit `{contents}` /
-     * `{description, messages}` with no `isError` key, so the payload alone
-     * cannot be distinguished from a successful one.
+     * Set when the payment of the current call settled. Only a settled
+     * answer may enter the idempotency cache, and the payload alone does not
+     * show it: `ReadResource` / `GetPrompt` serializers emit no `isError`
+     * key for a failed handler.
      */
-    private bool $settledHandlerFailed = false;
+    private bool $isSettled = false;
 
     /**
      * Template method shared by all three handlers. Owns the post-resolve
-     * 7-step gate: shape-verify → cache lookup → guardReplay → verify →
-     * settle → run → conditional cache store.
+     * gate: shape-verify → cache lookup → guardReplay → verify → run →
+     * settle → cache store. Settlement itself is in `settleAfterSuccess`.
      *
      * Order is load-bearing:
      *   1. **Cache lookup precedes `guardReplay`.** A legitimate retry of a
      *      previously settled call must hit the cache before the nonce
      *      store rejects the duplicate authorization.
-     *   2. **Cache store skips `Generator` results, `isError: true`
-     *      results, and any call whose handler threw.** Streamed responses
-     *      have no atomic snapshot; errors on a settled payment may carry
-     *      transient state and deserve a fresh handler call on retry. The
-     *      thrown-handler case needs its own flag because the resource and
-     *      prompt serializers emit no `isError` key.
-     *   3. **Snapshot shape is `['result' => $resultPayload]` exactly.**
+     *   2. **The handler runs before `settle`.** A failed call is not
+     *      charged, and an unpaid answer does not leave the server.
+     *   3. **Cache store skips `Generator` results and unsettled calls.**
+     *      Streamed responses have no atomic snapshot; a failed call
+     *      deserves a fresh handler run.
+     *   4. **Snapshot shape is `['result' => $resultPayload]` exactly.**
      *      `PaidToolResponseCache::isValidSnapshot` rejects anything else.
      *
      * Target resolution stays in the handler — only `X402CallTool` has a
@@ -95,7 +85,7 @@ trait PaymentGate
      * @template TPrimitive of Primitive
      * @param  TPrimitive                                                                                $target
      * @param  Closure(TPrimitive): CacheScope                                                           $scopeFor
-     * @param  Closure(TPrimitive, SettleResult): (Generator<mixed, JsonRpcResponse>|JsonRpcResponse)   $runWithReceipt
+     * @param  Closure(TPrimitive, Closure(callable(ResponseFactory): array<string, mixed>): (callable(ResponseFactory): array<string, mixed>)): (Generator<mixed, JsonRpcResponse>|JsonRpcResponse) $runPrimitive
      * @param  Closure(X402Price, TPrimitive): PaymentRequired                                           $buildChallenge
      * @param  Closure(): (Generator<mixed, JsonRpcResponse>|JsonRpcResponse)                            $priceAbsentPassthrough
      * @return Generator<mixed, JsonRpcResponse>|JsonRpcResponse
@@ -104,7 +94,7 @@ trait PaymentGate
         JsonRpcRequest $request,
         Primitive $target,
         Closure $scopeFor,
-        Closure $runWithReceipt,
+        Closure $runPrimitive,
         Closure $buildChallenge,
         Closure $priceAbsentPassthrough,
     ): Generator|JsonRpcResponse {
@@ -116,8 +106,8 @@ trait PaymentGate
 
         // Reset per invocation: handlers are resolved fresh per JSON-RPC
         // message in production, but a reused instance must not carry a
-        // previous call's failure into this one's cache decision.
-        $this->settledHandlerFailed = false;
+        // previous call's settlement into this one's cache decision.
+        $this->isSettled = false;
 
         $challenge = $buildChallenge($price, $target);
         $paymentMeta = $this->readPaymentMeta($request);
@@ -128,7 +118,7 @@ trait PaymentGate
 
         try {
             $signature = PaymentSignature::fromArray($paymentMeta);
-            (new ExactScheme())->verifyShape($signature, $challenge);
+            new ExactScheme()->verifyShape($signature, $challenge);
         } catch (InvalidPaymentException $invalidPaymentException) {
             return $this->paymentRequiredResult(
                 $request,
@@ -168,27 +158,91 @@ trait PaymentGate
             );
         }
 
-        $settle = $this->facilitator->settle($signature, $challenge);
-        if (! $settle->success) {
-            return $this->paymentRequiredResult(
-                $request,
-                $challenge,
-                $settle->errorReason ?? ErrorReason::UnexpectedSettleError->value,
-            );
+        $response = $runPrimitive(
+            $target,
+            fn (callable $serializable): callable => $this->settleAfterSuccess($serializable, $signature, $challenge),
+        );
+
+        if ($response instanceof Generator) {
+            return $this->endStreamOnFailure($request, $response);
         }
 
-        $response = $runWithReceipt($target, $settle);
+        $resultPayload = $response->toArray()['result'] ?? null;
 
-        if ($response instanceof JsonRpcResponse) {
-            $body = $response->toArray();
-            $resultPayload = $body['result'] ?? null;
-
-            if (is_array($resultPayload) && ($resultPayload['isError'] ?? false) !== true && ! $this->settledHandlerFailed) {
-                $this->responseCache->store($scope, $signature, ['result' => $resultPayload]);
-            }
+        if ($this->isSettled && is_array($resultPayload)) {
+            $this->responseCache->store($scope, $signature, ['result' => $resultPayload]);
         }
 
         return $response;
+    }
+
+    /**
+     * Wrap a primitive's serializer so the payment settles between a
+     * successful answer and its delivery. An error answer stays as it is and
+     * is not charged. A refused settlement replaces the answer with the 402
+     * envelope, so unpaid content does not go out.
+     *
+     * One wrapper serves both paths: `toJsonRpcResponse` calls the serializer
+     * once, and `toJsonRpcStreamedResponse` calls it once, for the terminal
+     * frame, after the handler's last response.
+     *
+     * @param  callable(ResponseFactory): array<string, mixed>  $serializable
+     * @return callable(ResponseFactory): array<string, mixed>
+     */
+    private function settleAfterSuccess(
+        callable $serializable,
+        PaymentSignature $signature,
+        PaymentRequired $challenge,
+    ): callable {
+        return function (ResponseFactory $factory) use ($serializable, $signature, $challenge): array {
+            $result = $serializable($factory);
+
+            if ($factory->responses()->contains(static fn (Response $response): bool => $response->isError())) {
+                return $result;
+            }
+
+            // The transport cannot send an answer that does not encode, so
+            // let it throw here, before the charge.
+            json_encode($result, JSON_THROW_ON_ERROR);
+
+            $settle = $this->facilitator->settle($signature, $challenge);
+
+            if (! $settle->success) {
+                return ($this->paymentRequiredSerializable())($this->paymentRequiredFactory(
+                    $challenge,
+                    $settle->errorReason ?? ErrorReason::UnexpectedSettleError->value,
+                ));
+            }
+
+            $this->isSettled = true;
+
+            $meta = $result['_meta'] ?? [];
+
+            return [
+                ...$result,
+                '_meta' => [
+                    ...(is_array($meta) ? $meta : []),
+                    self::META_RESPONSE_KEY => $this->buildReceipt($settle),
+                ],
+            ];
+        };
+    }
+
+    /**
+     * Once a stream has started, the server no longer turns an exception into
+     * an answer. Settlement runs inside the stream, so a facilitator that does
+     * not answer would end it without a terminal frame.
+     *
+     * @param  Generator<mixed, JsonRpcResponse>  $frames
+     * @return Generator<mixed, JsonRpcResponse>
+     */
+    private function endStreamOnFailure(JsonRpcRequest $request, Generator $frames): Generator
+    {
+        try {
+            yield from $frames;
+        } catch (Throwable $throwable) {
+            yield JsonRpcResponse::error($request->id, -32603, $this->toErrorMessage($throwable));
+        }
     }
 
     /**
@@ -263,6 +317,19 @@ trait PaymentGate
         ];
     }
 
+    private function paymentRequiredResult(
+        JsonRpcRequest $request,
+        PaymentRequired $challenge,
+        string $reason,
+        ?string $errorReason = null,
+    ): JsonRpcResponse {
+        return $this->toJsonRpcResponse(
+            $request,
+            $this->paymentRequiredFactory($challenge, $reason, $errorReason),
+            $this->paymentRequiredSerializable(),
+        );
+    }
+
     /**
      * Spec v2 §5.1: PaymentRequired body fields are
      * `{x402Version, resource, accepts, error?, extensions?}`. The
@@ -274,18 +341,17 @@ trait PaymentGate
      * content[0].text (JSON-stringified, for clients that haven't adopted
      * structuredContent yet). `Response::error` sets isError: true.
      *
-     * Uses `paymentRequiredSerializable` so the 402 envelope shape is
+     * Serialize it with `paymentRequiredSerializable`, so the 402 envelope shape is
      * identical across all three handlers (Tool, Resource, Prompt) —
      * the parent serializers for `ReadResource` and `GetPrompt` produce
      * `{contents: [...]}` and `{description, messages}` and would silently
      * drop `isError` / `structuredContent`.
      */
-    private function paymentRequiredResult(
-        JsonRpcRequest $request,
+    private function paymentRequiredFactory(
         PaymentRequired $challenge,
         string $reason,
         ?string $errorReason = null,
-    ): JsonRpcResponse {
+    ): ResponseFactory {
         $errorText = $errorReason !== null
             ? sprintf('%s (%s)', $reason, $errorReason)
             : $reason;
@@ -303,144 +369,29 @@ trait PaymentGate
 
         $textBody = json_encode($payload, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
 
-        $factory = (new ResponseFactory(Response::error($textBody)))
+        return new ResponseFactory(Response::error($textBody))
             ->withStructuredContent($payload);
-
-        return $this->toJsonRpcResponse($request, $factory, $this->paymentRequiredSerializable());
     }
 
     /**
-     * Wrap a parent-built serializable so the receipt rides on the
-     * terminal frame of a streamed response.
+     * Run a primitive's handler and turn a failure into a `Response::error`,
+     * which `settleAfterSuccess` does not charge. `JsonRpcException` passes: it
+     * is a handler-authored protocol error that must surface as a JSON-RPC
+     * error envelope. It ends the call before settlement.
      *
-     * **Why `callable $base` instead of generic-on-`Primitive`.** The
-     * vendor parent serializers have incompatible signatures —
-     * `CallTool::serializable(Tool)`, `GetPrompt::serializable(Prompt)`,
-     * `ReadResource::serializable(Resource, string)`. A trait method
-     * taking `Primitive` cannot dispatch to those without `instanceof`
-     * branching or PHPStan suppressions. Cleaner: handler computes
-     * `$base = $this->serializable($primitive[, $uri])` at the call
-     * site and passes the closure in. Trait stamps the receipt onto
-     * the factory before delegating.
-     *
-     * @param  callable(ResponseFactory): array<string, mixed>                  $base
-     * @param  array{success: true, transaction: string, network: string, payer: string} $receipt
-     * @return callable(ResponseFactory): array<string, mixed>
-     */
-    private function streamingSerializable(callable $base, array $receipt): callable
-    {
-        return static function (ResponseFactory $factory) use ($base, $receipt): array {
-            $factory->withMeta(self::META_RESPONSE_KEY, $receipt);
-
-            /** @var array<string, mixed> */
-            return $base($factory);
-        };
-    }
-
-    /**
-     * Shape a post-settle handler failure into an error `Response`.
-     *
-     * Mirrors `laravel/mcp` 1.0's `InteractsWithResponses::toErrorResponse`:
-     * validation and auth failures are the caller's own fault and carry
-     * their message, anything else is reported and replaced with a generic
-     * string unless `app.debug` is on. Without that last step the unified
-     * catch would turn every internal exception message (DSNs, driver
-     * errors, file paths) into wire output on a paid call — the older
-     * laravel/mcp minors never surfaced those.
-     */
-    private function postSettleErrorResponse(Throwable $throwable): Response
-    {
-        if ($throwable instanceof ValidationException) {
-            return Response::error(ValidationMessages::from($throwable));
-        }
-
-        if ($throwable instanceof AuthenticationException || $throwable instanceof AuthorizationException) {
-            return Response::error($throwable->getMessage());
-        }
-
-        $container = Container::getInstance();
-
-        $config = $container->make(ConfigRepository::class);
-
-        if ($config->get('app.debug', false) === true) {
-            return Response::error($throwable->getMessage());
-        }
-
-        try {
-            $this->reportThrough($container->make(ExceptionHandler::class), $throwable);
-        } catch (Throwable) {
-            // Reporting is best-effort. A misconfigured or missing handler
-            // must not swallow the receipt this method exists to preserve.
-        }
-
-        return Response::error('An internal server error occurred.');
-    }
-
-    /**
-     * Report through the contract rather than whatever concrete handler the
-     * container happens to hold — under Testbench that is Collision's
-     * `@internal` handler, and calling it directly couples this package to
-     * another vendor's internals.
-     */
-    private function reportThrough(ExceptionHandler $exceptionHandler, Throwable $throwable): void
-    {
-        $exceptionHandler->report($throwable);
-    }
-
-    /**
-     * Invoke a settled primitive's handler and normalise every failure into
-     * a `Response::error` so the caller can still stamp the receipt on it.
-     *
-     * Mirrors `wrapStreamingForReceipt` for the synchronous path: a paid
-     * call that has already settled on-chain must emit settlement proof
-     * even when the handler throws. `JsonRpcException` is the explicit
-     * non-catch — it is a handler-authored protocol error that must
-     * surface as a JSON-RPC error envelope, not a result envelope.
-     *
-     * Version note: laravel/mcp <= 0.9 catches Auth/Authn/Validation
-     * around its own handler dispatch, >= 1.0 catches every Throwable
-     * (and rewrites the message outside debug mode). Catching here keeps
-     * the paid path identical on every supported minor.
+     * A streaming handler needs no such catch: `toJsonRpcStreamedResponse`
+     * turns an exception into an error `Response` for the terminal frame.
      *
      * @param  Closure(): mixed  $invoke
      */
-    private function invokeForReceipt(Closure $invoke): mixed
+    private function runHandler(Closure $invoke): mixed
     {
         try {
             return $invoke();
         } catch (JsonRpcException $jsonRpcException) {
             throw $jsonRpcException;
         } catch (Throwable $throwable) {
-            $this->settledHandlerFailed = true;
-
-            return $this->postSettleErrorResponse($throwable);
-        }
-    }
-
-    /**
-     * Wrap the primitive's iterable so any Throwable thrown mid-stream becomes a
-     * terminal Response::error frame instead of propagating past the
-     * streaming method. Lets the receipt always land on a settled payment.
-     *
-     * JsonRpcException is the explicit non-catch — it represents a
-     * tool-authored protocol error that must surface as a JSON-RPC error
-     * envelope, not a tool-result envelope.
-     *
-     * @param  iterable<Response|ResponseFactory|string>  $responses
-     * @return Generator<int, Response|ResponseFactory|string>
-     */
-    private function wrapStreamingForReceipt(iterable $responses): Generator
-    {
-        try {
-            foreach ($responses as $response) {
-                yield $response;
-            }
-        } catch (JsonRpcException $jsonRpcException) {
-            throw $jsonRpcException;
-        } catch (Throwable $throwable) {
-            $this->settledHandlerFailed = true;
-
-            yield $this->postSettleErrorResponse($throwable);
+            return $this->toErrorResponse($throwable);
         }
     }
 

@@ -1,0 +1,357 @@
+<?php
+
+declare(strict_types=1);
+
+use Illuminate\Auth\Access\AuthorizationException;
+use Laravel\Mcp\Exceptions\JsonRpcException;
+use Laravel\Mcp\Response;
+use Laravel\Mcp\ResponseFactory;
+use Laravel\Mcp\Schema\Implementation;
+use Laravel\Mcp\Server\Prompt;
+use Laravel\Mcp\Server\Resource;
+use Laravel\Mcp\Server\ServerContext;
+use Laravel\Mcp\Server\Tool;
+use Laravel\Mcp\Transport\JsonRpcRequest;
+use Laravel\Mcp\Transport\JsonRpcResponse;
+use X402\Exceptions\FacilitatorException;
+use X402\Facilitator\DiscoveryPage;
+use X402\Facilitator\DiscoveryQuery;
+use X402\Facilitator\FacilitatorClient;
+use X402\Facilitator\SettleResult;
+use X402\Facilitator\SupportedKinds;
+use X402\Facilitator\VerifyResult;
+use X402\Laravel\Mcp\Attributes\X402Price;
+use X402\Laravel\Mcp\Server\Cache\PaidToolResponseCache;
+use X402\Laravel\Mcp\Server\ChallengeFactory;
+use X402\Laravel\Mcp\Server\Methods\X402CallTool;
+use X402\Laravel\Mcp\Server\Methods\X402GetPrompt;
+use X402\Laravel\Mcp\Server\Methods\X402ReadResource;
+use X402\Protocol\PaymentRequired;
+use X402\Protocol\PaymentSignature;
+use X402\Replay\InMemoryNonceStore;
+use X402\Replay\NonceStoreContract;
+
+#[X402Price(amount: '0.01', asset: 'USDC', network: 'base')]
+final class ScriptedTool extends Tool
+{
+    /**
+     * @param  Closure(): mixed  $script
+     */
+    public function __construct(private readonly Closure $script) {}
+
+    public function handle(): mixed
+    {
+        return ($this->script)();
+    }
+}
+
+#[X402Price(amount: '0.01', asset: 'USDC', network: 'base')]
+final class ScriptedResource extends Resource
+{
+    protected string $uri = 'mcp://test/scripted';
+
+    /**
+     * @param  Closure(): mixed  $script
+     */
+    public function __construct(private readonly Closure $script) {}
+
+    public function handle(): mixed
+    {
+        return ($this->script)();
+    }
+}
+
+#[X402Price(amount: '0.01', asset: 'USDC', network: 'base')]
+final class ScriptedPrompt extends Prompt
+{
+    /**
+     * @param  Closure(): mixed  $script
+     */
+    public function __construct(private readonly Closure $script) {}
+
+    public function handle(): mixed
+    {
+        return ($this->script)();
+    }
+}
+
+/**
+ * Logs its calls, so a test can check the order of verify, handler and settle.
+ */
+final class LoggingFacilitator implements FacilitatorClient
+{
+    /** @var list<string> */
+    public array $events = [];
+
+    public function __construct(
+        private readonly bool $settles = true,
+        private readonly ?Throwable $settleThrows = null,
+    ) {}
+
+    public function verify(PaymentSignature $signature, PaymentRequired $challenge): VerifyResult
+    {
+        $this->events[] = 'verify';
+
+        return new VerifyResult(true, null, '0xpayer');
+    }
+
+    public function settle(PaymentSignature $signature, PaymentRequired $challenge): SettleResult
+    {
+        $this->events[] = 'settle';
+
+        if ($this->settleThrows instanceof Throwable) {
+            throw $this->settleThrows;
+        }
+
+        return new SettleResult(
+            $this->settles,
+            $this->settles ? '0xtxhash' : '',
+            $challenge->network,
+            '0xpayer',
+            $this->settles ? null : 'insufficient_funds',
+        );
+    }
+
+    public function supported(): SupportedKinds
+    {
+        return new SupportedKinds(kinds: []);
+    }
+
+    public function discoverResources(DiscoveryQuery $query = new DiscoveryQuery()): DiscoveryPage
+    {
+        return new DiscoveryPage(items: [], limit: $query->limit, offset: $query->offset, total: 0);
+    }
+}
+
+/**
+ * @param  Closure(): mixed  $script
+ * @param  array<string, mixed>|null  $payment
+ * @return Generator<mixed, JsonRpcResponse>|JsonRpcResponse
+ */
+function callScripted(
+    string $method,
+    Closure $script,
+    FacilitatorClient $facilitator,
+    ?array $payment = null,
+    NonceStoreContract $nonces = new InMemoryNonceStore(),
+): Generator|JsonRpcResponse {
+    $cache = resolve(PaidToolResponseCache::class);
+    $challenges = resolve(ChallengeFactory::class);
+
+    [$handler, $params] = match ($method) {
+        'tools/call' => [
+            new X402CallTool($facilitator, $nonces, $cache, $challenges),
+            ['name' => 'scripted-tool', 'arguments' => []],
+        ],
+        'resources/read' => [
+            new X402ReadResource($facilitator, $nonces, $cache, $challenges),
+            ['uri' => 'mcp://test/scripted'],
+        ],
+        'prompts/get' => [
+            new X402GetPrompt($facilitator, $nonces, $cache, $challenges),
+            ['name' => 'scripted-prompt', 'arguments' => []],
+        ],
+        default => throw new InvalidArgumentException("No gated handler for [{$method}]."),
+    };
+
+    $payment ??= buildPaymentMeta('0x000000000000000000000000000000000000beef');
+
+    return $handler->handle(
+        new JsonRpcRequest(id: 1, method: $method, params: [...$params, '_meta' => ['x402/payment' => $payment]]),
+        new ServerContext(
+            supportedProtocolVersions: ['2025-11-25'],
+            serverCapabilities: [],
+            implementation: new Implementation('test', '0.0.1'),
+            instructions: '',
+            maxPaginationLength: 50,
+            defaultPaginationLength: 15,
+            tools: [new ScriptedTool($script)],
+            resources: [new ScriptedResource($script)],
+            prompts: [new ScriptedPrompt($script)],
+        ),
+    );
+}
+
+/**
+ * The last frame of a stream, or the only answer of a normal call.
+ *
+ * @param  Generator<mixed, JsonRpcResponse>|JsonRpcResponse  $answer
+ * @return array<string, mixed>
+ */
+function finalFrame(Generator|JsonRpcResponse $answer): array
+{
+    $frames = $answer instanceof Generator ? iterator_to_array($answer, preserve_keys: false) : [$answer];
+
+    return array_last($frames)?->toArray() ?? throw new RuntimeException('The call gave no answer.');
+}
+
+dataset('gated methods', ['tools/call', 'resources/read', 'prompts/get']);
+
+dataset('failed calls', [
+    'throws' => [static fn (): never => throw new RuntimeException('handler failed')],
+    'refuses access' => [static fn (): never => throw new AuthorizationException('handler failed')],
+    'returns an error' => [static fn (): Response => Response::error('handler failed')],
+    'returns an error next to content' => [static fn (): ResponseFactory => new ResponseFactory([
+        Response::text('partial content'),
+        Response::error('handler failed'),
+    ])],
+    'returns something else' => [static fn (): int => 42],
+    'throws in a stream' => [static function (): Generator {
+        yield Response::notification('progress', ['percent' => 50]);
+
+        throw new RuntimeException('handler failed');
+    }],
+    'refuses access in a stream' => [static function (): Generator {
+        yield Response::notification('progress', ['percent' => 50]);
+
+        throw new AuthorizationException('handler failed');
+    }],
+    'streams an error' => [static function (): Generator {
+        yield Response::text('partial content');
+
+        yield Response::error('handler failed');
+    }],
+]);
+
+it('charges after the handler succeeds', function (string $method): void {
+    $facilitator = new LoggingFacilitator();
+
+    $answer = callScripted($method, static function () use ($facilitator): Response {
+        $facilitator->events[] = 'handler';
+
+        return Response::text('paid content');
+    }, $facilitator);
+
+    expect($facilitator->events)->toBe(['verify', 'handler', 'settle'])
+        ->and($answer)->toBeInstanceOf(JsonRpcResponse::class)
+        ->and(finalFrame($answer))->toHaveKey('result._meta', ['x402/payment-response' => expectedReceipt()]);
+})->with('gated methods');
+
+it('charges for a stream after its last response and before the content goes out', function (string $method): void {
+    $facilitator = new LoggingFacilitator();
+
+    $answer = callScripted($method, static function () use ($facilitator): Generator {
+        yield Response::notification('progress', ['percent' => 50]);
+
+        yield Response::text('paid content');
+
+        $facilitator->events[] = 'handler ended';
+    }, $facilitator);
+
+    if (! $answer instanceof Generator) {
+        throw new RuntimeException('Expected a stream.');
+    }
+
+    $seen = [];
+
+    foreach ($answer as $frame) {
+        $facilitator->events[] = 'frame';
+        $seen[] = $frame;
+    }
+
+    expect($facilitator->events)->toBe(['verify', 'frame', 'handler ended', 'settle', 'frame'])
+        ->and($seen[1]->toArray())->toHaveKey('result._meta', ['x402/payment-response' => expectedReceipt()])
+        ->and($seen[1]->toJson())->toContain('paid content');
+})->with('gated methods');
+
+it('adds the receipt to the metadata of the handler', function (string $method): void {
+    $script = static fn (): ResponseFactory => new ResponseFactory(Response::text('paid content'))->withMeta('trace', 'abc');
+
+    expect(finalFrame(callScripted($method, $script, new LoggingFacilitator())))
+        ->toHaveKey('result._meta', ['trace' => 'abc', 'x402/payment-response' => expectedReceipt()]);
+})->with('gated methods');
+
+it('does not charge for a failed call', function (string $method, Closure $script): void {
+    $facilitator = new LoggingFacilitator();
+
+    $frame = finalFrame(callScripted($method, $script, $facilitator));
+
+    expect($facilitator->events)->toBe(['verify'])
+        ->and($frame)->toHaveKey('result')
+        ->and(json_encode($frame))->not->toContain('x402/payment-response');
+})->with('gated methods')->with('failed calls');
+
+it('does not charge when the handler answers with a protocol error', function (string $method): void {
+    $facilitator = new LoggingFacilitator();
+    $script = static fn (): never => throw new JsonRpcException('not today', -32001);
+
+    expect(fn (): Generator|JsonRpcResponse => callScripted($method, $script, $facilitator))
+        ->toThrow(JsonRpcException::class, 'not today')
+        ->and($facilitator->events)->toBe(['verify']);
+})->with('gated methods');
+
+it('does not charge for an answer that cannot be encoded', function (string $method): void {
+    $facilitator = new LoggingFacilitator();
+    $script = static fn (): Response => Response::text("\xB1\x31");
+
+    expect(fn (): Generator|JsonRpcResponse => callScripted($method, $script, $facilitator))
+        ->toThrow(JsonException::class)
+        ->and($facilitator->events)->toBe(['verify']);
+})->with('gated methods');
+
+it('keeps the content back when the payment does not settle', function (string $method, Closure $script): void {
+    $facilitator = new LoggingFacilitator(settles: false);
+
+    $frame = finalFrame(callScripted($method, $script, $facilitator));
+
+    expect($facilitator->events)->toBe(['verify', 'settle'])
+        ->and($frame)->toHaveKey('result.isError', true)
+        ->and($frame)->toHaveKey('result.structuredContent.error', 'insufficient_funds')
+        ->and(json_encode($frame))->not->toContain('paid content')
+        ->and(json_encode($frame))->not->toContain('x402/payment-response');
+})->with('gated methods')->with([
+    'a normal answer' => [static fn (): Response => Response::text('paid content')],
+    'a stream' => [static function (): Generator {
+        yield Response::text('paid content');
+    }],
+]);
+
+it('closes a stream with a protocol error when the facilitator gives no answer', function (string $method): void {
+    config()->set('app.debug', false);
+
+    $facilitator = new LoggingFacilitator(settleThrows: new FacilitatorException('facilitator is down'));
+
+    $frame = finalFrame(callScripted($method, static function (): Generator {
+        yield Response::text('paid content');
+    }, $facilitator));
+
+    expect($frame)->toBe([
+        'jsonrpc' => '2.0',
+        'id' => 1,
+        'error' => ['code' => -32603, 'message' => 'An internal server error occurred.'],
+    ]);
+})->with('gated methods');
+
+it('refuses a payment whose call failed and accepts a new one', function (string $method): void {
+    $facilitator = new LoggingFacilitator();
+    $nonces = new InMemoryNonceStore();
+    $payment = buildPaymentMeta('0x000000000000000000000000000000000000beef');
+
+    $failing = static fn (): never => throw new RuntimeException('handler failed');
+    $working = static fn (): Response => Response::text('paid content');
+
+    callScripted($method, $failing, $facilitator, $payment, $nonces);
+
+    $samePayment = finalFrame(callScripted($method, $working, $facilitator, $payment, $nonces));
+
+    expect(json_encode($samePayment))->toContain('replay_attempt')
+        ->and($facilitator->events)->toBe(['verify']);
+
+    $newPayment = finalFrame(callScripted($method, $working, $facilitator, nonces: $nonces));
+
+    expect(json_encode($newPayment))->toContain('paid content')
+        ->and($facilitator->events)->toBe(['verify', 'verify', 'settle']);
+})->with('gated methods');
+
+it('does not replay a refused settlement as the answer', function (string $method): void {
+    $facilitator = new LoggingFacilitator(settles: false);
+    $nonces = new InMemoryNonceStore();
+    $payment = buildPaymentMeta('0x000000000000000000000000000000000000beef');
+    $script = static fn (): Response => Response::text('paid content');
+
+    callScripted($method, $script, $facilitator, $payment, $nonces);
+
+    $retry = finalFrame(callScripted($method, $script, $facilitator, $payment, $nonces));
+
+    expect($retry)->toHaveKey('result.structuredContent.error', 'Nonce already used (replay attempt). (replay_attempt)');
+})->with('gated methods');

@@ -50,7 +50,7 @@ final class PaidUnauthorizedTool extends Tool
 
     public function handle(Request $request): Response
     {
-        throw new AuthorizationException('not allowed after settle');
+        throw new AuthorizationException('not allowed');
     }
 }
 
@@ -93,30 +93,11 @@ final class PaidNotificationsOnlyTool extends Tool
 }
 
 #[X402Price(amount: '0.01', asset: 'USDC', network: 'base')]
-final class PaidStreamingThrowsTool extends Tool
-{
-    public function description(): string
-    {
-        return 'Paid streaming tool that yields one notification then throws AuthorizationException mid-stream.';
-    }
-
-    /**
-     * @return Generator<int, Response>
-     */
-    public function handle(Request $request): Generator
-    {
-        yield Response::notification('progress', ['percent' => 50]);
-
-        throw new AuthorizationException('mid-stream auth fail');
-    }
-}
-
-#[X402Price(amount: '0.01', asset: 'USDC', network: 'base')]
 final class PaidStreamingThrowsRuntimeTool extends Tool
 {
     public function description(): string
     {
-        return 'Paid streaming tool that yields one notification then throws a generic RuntimeException — pins the documented receipt-loss invariant.';
+        return 'Paid streaming tool that yields one notification then throws a generic RuntimeException.';
     }
 
     /**
@@ -444,19 +425,18 @@ it('delegates unknown tool names to the parent CallTool which throws JsonRpcExce
 });
 
 it('pins the parent CallTool invocation contract for AuthorizationException', function (): void {
-    // CONTRACT TEST. X402CallTool::runToolWithReceipt mirrors parent
+    // CONTRACT TEST. X402CallTool::runTool mirrors parent
     // CallTool's Container::call + Auth/Validation catch. If
     // upstream ever changes that catch shape — drops a clause, swaps
     // exceptions, moves the dispatch elsewhere — paid tools would
     // silently lose the parity. This test pins the upstream behavior
     // by exercising the parent class directly. When this fails, audit
-    // X402CallTool::runToolWithReceipt for the same change.
+    // X402CallTool::runTool for the same change.
     //
-    // Behavioural, not source-sniffing: laravel/mcp moved the catch from
-    // `CallTool::handle` (<= 0.9) into `ToolInvoker` /
-    // `InteractsWithResponses::callHandler` (>= 1.0). What must stay stable
-    // across the supported range is the *result*: an AuthorizationException
-    // becomes an `isError` tool result carrying the exception message.
+    // Behavioural, not source-sniffing: laravel/mcp has moved the catch
+    // before. What must stay stable across the supported range is the
+    // *result*: an AuthorizationException becomes an `isError` tool result
+    // carrying the exception message.
     $parent = new CallTool();
 
     $rpcRequest = makeJsonRpcRequest('free-unauthorized-tool');
@@ -473,13 +453,12 @@ it('pins the parent CallTool invocation contract for AuthorizationException', fu
     expect($content[0]['text'] ?? null)->toBe('not allowed by parent');
 });
 
-it('mirrors the parent invocation contract for paid tools and still attaches the receipt', function (): void {
+it('mirrors the parent invocation contract for paid tools', function (): void {
     // PARITY TEST. Same scenario as the parent-contract test above,
     // but routed through X402CallTool with a priced tool. Asserts our
-    // mirror in runToolWithReceipt produces the same wrapped error
-    // result AND still injects the settlement receipt. If parent
-    // changes its catch shape (see test above) and we update the
-    // mirror to match, this should keep passing.
+    // mirror in runTool produces the same wrapped error result. If
+    // parent changes its catch shape (see test above) and we update
+    // the mirror to match, this should keep passing.
     $rpcRequest = makeJsonRpcRequest('paid-unauthorized-tool', [
         '_meta' => ['x402/payment' => buildPaymentMeta('0x000000000000000000000000000000000000beef')],
     ]);
@@ -492,14 +471,7 @@ it('mirrors the parent invocation contract for paid tools and still attaches the
 
     /** @var list<array<string, mixed>> $content */
     $content = $result['content'] ?? [];
-    expect($content[0]['text'] ?? null)->toBe('not allowed after settle');
-
-    // Receipt MUST still attach — payment was settled before the
-    // tool ran. This is intentional per the x402 v2 spec; the
-    // README "Post-settle tool failure" section explains why.
-    /** @var array<string, mixed> $meta */
-    $meta = $result['_meta'] ?? [];
-    expect($meta['x402/payment-response'] ?? null)->toBe(expectedReceipt());
+    expect($content[0]['text'] ?? null)->toBe('not allowed');
 });
 
 it('injects the receipt onto the terminal frame of a streaming response, not the notifications', function (): void {
@@ -556,137 +528,9 @@ it('still attaches the receipt to the closing frame when the tool yields only no
     expect($meta['x402/payment-response'] ?? null)->toBe(expectedReceipt());
 });
 
-it('stamps the receipt on the terminal frame even when the generator throws a generic Throwable mid-stream', function (): void {
-    // Pins the README "Post-settle tool failure" guarantee: settled
-    // payments always emit settlement proof, regardless of whether the
-    // tool's mid-stream failure is `AuthorizationException`,
-    // `ValidationException`, or a generic `RuntimeException`/`TypeError`/
-    // `JsonException`. The wrapper in `X402CallTool::wrapStreamingForReceipt`
-    // catches every Throwable except `JsonRpcException` (protocol-level,
-    // must propagate) and yields a terminal `Response::error` so the
-    // upstream's terminal `toJsonRpcResponse` runs `streamingSerializable`
-    // and stamps `result._meta["x402/payment-response"]`.
-    //
-    // Inverted from the previous "receipt is lost in transit" test
-    // following Codex review: for a paid system, observability of
-    // payment-proof outweighs parity with the parent CallTool's narrower
-    // catch shape.
-    // Debug is set explicitly: the exception message only reaches the wire
-    // in debug mode, and the ambient value differs between a local run and
-    // CI (`APP_DEBUG=false`).
-    config()->set('app.debug', true);
-
-    $rpcRequest = makeJsonRpcRequest('paid-streaming-throws-runtime-tool', [
-        '_meta' => ['x402/payment' => buildPaymentMeta('0x000000000000000000000000000000000000beef')],
-    ]);
-
-    $frames = streamFrames(
-        makeCallTool()->handle($rpcRequest, makeServerContext([new PaidStreamingThrowsRuntimeTool()])),
-    );
-
-    expect($frames)->toHaveCount(2);
-
-    // Frame 1: notification yielded before the throw, no result envelope.
-    $notif = $frames[0]->toArray();
-    expect($notif)->not->toHaveKey('result');
-
-    // Frame 2: terminal error frame with receipt stamped.
-    $terminal = $frames[1]->toArray();
-
-    /** @var array<string, mixed> $result */
-    $result = $terminal['result'];
-    expect($result['isError'] ?? null)->toBeTrue();
-
-    /** @var list<array<string, mixed>> $content */
-    $content = $result['content'] ?? [];
-    expect($content[0]['text'] ?? null)->toBe('mid-stream generic failure');
-
-    /** @var array<string, mixed> $meta */
-    $meta = $result['_meta'];
-    expect($meta['x402/payment-response'] ?? null)->toBe(expectedReceipt());
-});
-
-it('attaches the receipt to the terminal error frame when the generator throws AuthorizationException mid-stream', function (): void {
-    // Generator-time exceptions are caught inside vendor's
-    // `Concerns/InteractsWithResponses::toJsonRpcStreamedResponse`, NOT
-    // by `runToolWithReceipt`'s outer try/catch. The catch yields a
-    // terminal `toJsonRpcResponse(Response::error(...), $serializable)`,
-    // and our `streamingSerializable` runs there — so the receipt still
-    // lands on the terminal error frame.
-    $rpcRequest = makeJsonRpcRequest('paid-streaming-throws-tool', [
-        '_meta' => ['x402/payment' => buildPaymentMeta('0x000000000000000000000000000000000000beef')],
-    ]);
-
-    $frames = streamFrames(
-        makeCallTool()->handle($rpcRequest, makeServerContext([new PaidStreamingThrowsTool()])),
-    );
-
-    expect($frames)->toHaveCount(2);
-
-    // Frame 1: the notification still emits before the throw.
-    $notif = $frames[0]->toArray();
-    expect($notif['method'] ?? null)->toBe('progress');
-
-    // Frame 2: terminal error frame still carries the receipt.
-    $terminal = $frames[1]->toArray();
-
-    /** @var array<string, mixed> $result */
-    $result = $terminal['result'];
-    expect($result['isError'] ?? null)->toBeTrue();
-
-    /** @var array<string, mixed> $meta */
-    $meta = $result['_meta'];
-    expect($meta['x402/payment-response'] ?? null)->toBe(expectedReceipt());
-});
-
-#[X402Price(amount: '0.01', asset: 'USDC', network: 'base')]
-final class PaidSyncThrowsRuntimeTool extends Tool
-{
-    public function description(): string
-    {
-        return 'Paid tool that throws a generic RuntimeException synchronously after settle.';
-    }
-
-    public function handle(Request $request): Response
-    {
-        throw new RuntimeException('sync generic tool failure');
-    }
-}
-
-it('stamps the receipt when a settled tool throws a generic Throwable synchronously', function (): void {
-    // Companion to the mid-stream test: `PaymentGate::invokeForReceipt`
-    // normalises every non-JsonRpcException failure into an error result,
-    // so the README's "settlement receipt always lands on the response"
-    // guarantee holds on the synchronous path too — and identically on
-    // every supported laravel/mcp minor (<= 0.9 only caught
-    // Auth/Authn/Validation around its own dispatch).
-    config()->set('app.debug', true);
-
-    $rpcRequest = makeJsonRpcRequest('paid-sync-throws-runtime-tool', [
-        '_meta' => ['x402/payment' => buildPaymentMeta('0x000000000000000000000000000000000000beef')],
-    ]);
-
-    $response = makeCallTool()->handle($rpcRequest, makeServerContext([new PaidSyncThrowsRuntimeTool()]));
-
-    expect($response)->not->toBeInstanceOf(Generator::class);
-
-    /** @var array<string, mixed> $result */
-    $result = $response->toArray()['result'];
-    expect($result['isError'] ?? null)->toBeTrue();
-
-    /** @var list<array<string, mixed>> $content */
-    $content = $result['content'] ?? [];
-    expect($content[0]['text'] ?? null)->toBe('sync generic tool failure');
-
-    /** @var array<string, mixed> $meta */
-    $meta = $result['_meta'];
-    expect($meta['x402/payment-response'] ?? null)->toBe(expectedReceipt());
-});
-
 it('hides the exception message of a mid-stream failure when app.debug is off', function (): void {
-    // Same redaction as the synchronous path — the streaming wrapper routes
-    // through `PaymentGate::postSettleErrorResponse` too, so a paid stream
-    // cannot leak internal exception text on its terminal frame.
+    // Same redaction as the synchronous path: a paid stream must not leak
+    // internal exception text on its terminal frame.
     config()->set('app.debug', false);
 
     $rpcRequest = makeJsonRpcRequest('paid-streaming-throws-runtime-tool', [
@@ -706,8 +550,4 @@ it('hides the exception message of a mid-stream failure when app.debug is off', 
     /** @var list<array<string, mixed>> $content */
     $content = $result['content'] ?? [];
     expect($content[0]['text'] ?? null)->toBe('An internal server error occurred.');
-
-    /** @var array<string, mixed> $meta */
-    $meta = $result['_meta'];
-    expect($meta['x402/payment-response'] ?? null)->toBe(expectedReceipt());
 });
