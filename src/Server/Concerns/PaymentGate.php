@@ -118,6 +118,7 @@ trait PaymentGate
 
         try {
             $signature = PaymentSignature::fromArray($paymentMeta);
+            $this->guardOffer($signature, $challenge);
             new ExactScheme()->verifyShape($signature, $challenge);
         } catch (InvalidPaymentException $invalidPaymentException) {
             return $this->paymentRequiredResult(
@@ -271,6 +272,31 @@ trait PaymentGate
         }
 
         return $out;
+    }
+
+    /**
+     * A payment says which offer it accepts. The facilitator gets our offer, so
+     * do not depend on it to notice that the agent accepted another one.
+     * `PaymentEnforcer` has the same check for HTTP routes.
+     */
+    private function guardOffer(PaymentSignature $signature, PaymentRequired $offer): void
+    {
+        $accepted = $signature->accepted;
+
+        if (! $accepted instanceof PaymentRequired) {
+            return;
+        }
+
+        $isSameOffer = $accepted->amount === $offer->amount
+            && strcasecmp($accepted->asset, $offer->asset) === 0
+            && strcasecmp($accepted->payTo, $offer->payTo) === 0;
+
+        if (! $isSameOffer) {
+            throw InvalidPaymentException::with(
+                ErrorReason::InvalidPaymentRequirements,
+                'The accepted offer is not an offer for this call: the amount, asset or payTo is different.',
+            );
+        }
     }
 
     /**

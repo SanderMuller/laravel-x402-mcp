@@ -355,3 +355,47 @@ it('does not replay a refused settlement as the answer', function (string $metho
 
     expect($retry)->toHaveKey('result.structuredContent.error', 'Nonce already used (replay attempt). (replay_attempt)');
 })->with('gated methods');
+
+it('refuses a payment that is not for the offer', function (string $method, array $accepted, string $value, string $reason): void {
+    $facilitator = new LoggingFacilitator();
+    $payment = buildPaymentMeta('0x000000000000000000000000000000000000beef', $value);
+    $offer = [
+        'scheme' => 'exact',
+        'network' => 'eip155:8453',
+        'amount' => '10000',
+        'asset' => config()->string('x402.asset.address'),
+        'payTo' => '0x000000000000000000000000000000000000beef',
+        'maxTimeoutSeconds' => 60,
+    ];
+    $script = static fn (): Response => Response::text('paid content');
+
+    $frame = finalFrame(callScripted($method, $script, $facilitator, [...$payment, 'accepted' => [...$offer, ...$accepted]]));
+
+    expect($facilitator->events)
+        ->toBeEmpty()
+        ->and($frame)->toHaveKey('result.isError', true)
+        ->and($frame)->toHaveKey('result.structuredContent.accepts.0.amount', '10000')
+        ->and(json_encode($frame))->toContain('(' . $reason . ')')
+        ->and(json_encode($frame))->not->toContain('paid content');
+})->with('gated methods')->with([
+    'another amount' => [['amount' => '1'], '10000', 'invalid_payment_requirements'],
+    'another asset' => [['asset' => '0x00000000000000000000000000000000000000aa'], '10000', 'invalid_payment_requirements'],
+    'another recipient' => [['payTo' => '0x00000000000000000000000000000000000000aa'], '10000', 'invalid_payment_requirements'],
+    'signed for less' => [[], '9999', 'invalid_exact_evm_payload_authorization_value_mismatch'],
+]);
+
+it('accepts the offer in another letter case', function (string $method): void {
+    $facilitator = new LoggingFacilitator();
+    $payment = [...buildPaymentMeta('0x000000000000000000000000000000000000beef'), 'accepted' => [
+        'scheme' => 'exact',
+        'network' => 'eip155:8453',
+        'amount' => '10000',
+        'asset' => strtolower(config()->string('x402.asset.address')),
+        'payTo' => '0x000000000000000000000000000000000000BEEF',
+        'maxTimeoutSeconds' => 60,
+    ]];
+
+    callScripted($method, static fn (): Response => Response::text('paid content'), $facilitator, $payment);
+
+    expect($facilitator->events)->toBe(['verify', 'settle']);
+})->with('gated methods');
