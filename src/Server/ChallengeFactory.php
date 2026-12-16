@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace X402\Laravel\Mcp\Server;
 
 use Illuminate\Contracts\Config\Repository;
+use RuntimeException;
 use X402\Laravel\Mcp\Attributes\X402Price;
 use X402\Laravel\Support\AssetRegistry;
 use X402\Laravel\Support\ConfigReader;
@@ -34,13 +35,18 @@ final readonly class ChallengeFactory
     {
         $network = NetworkRegistry::toCaip2($price->network);
         $asset = $this->assets->forNetwork($price->asset, $network);
+        $payTo = $price->payTo ?? ConfigReader::string($this->config, 'x402.recipient');
+
+        if ($payTo === '') {
+            throw new RuntimeException('x402.recipient is not configured. Set X402_RECIPIENT in your environment, or payTo on the price.');
+        }
 
         return new PaymentRequired(
             scheme: 'exact',
             network: $network,
             amount: PriceParser::toAtomic($price->amount, $asset->decimals),
             asset: $asset->address,
-            payTo: $price->payTo ?? ConfigReader::string($this->config, 'x402.recipient'),
+            payTo: $payTo,
             maxTimeoutSeconds: ConfigReader::int($this->config, 'x402.max_timeout_seconds', 60),
             resource: $resource,
             description: $description,

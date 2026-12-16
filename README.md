@@ -21,7 +21,7 @@ The bridge inherits its facilitator wiring, recipient address, and asset config 
 php artisan x402:install
 ```
 
-This sets `X402_RECIPIENT` and (optionally) `X402_PRIVATE_KEY` in `.env` and publishes the `config/x402.php` file. Verify with `php artisan x402:verify-config`.
+This sets `X402_RECIPIENT` and (optionally) `X402_PRIVATE_KEY` in `.env` and publishes the `config/x402.php` file. Verify with `php artisan x402:verify-config`. Without a recipient, every call to a paid tool, resource or prompt fails, unless its price has `payTo`.
 
 ## Usage
 

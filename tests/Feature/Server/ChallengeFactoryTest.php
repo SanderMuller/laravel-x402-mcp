@@ -35,3 +35,21 @@ it('offers the token in the price', function (): void {
 it('refuses a token that is not in the config', function (): void {
     resolve(ChallengeFactory::class)->build(new X402Price('0.01', 'NOPE'), 'mcp://tool/test', 'Test');
 })->throws(RuntimeException::class, 'Unknown x402 asset symbol "NOPE"');
+
+it('refuses to build an offer that pays nobody', function (?string $recipient, ?string $payTo): void {
+    config()->set('x402.recipient', $recipient);
+
+    resolve(ChallengeFactory::class)->build(new X402Price('0.01', payTo: $payTo), 'mcp://tool/test', 'Test');
+})->with([
+    'no recipient' => [null, null],
+    'empty recipient' => ['', null],
+    'empty payTo on the price' => ['0x000000000000000000000000000000000000beef', ''],
+])->throws(RuntimeException::class, 'x402.recipient is not configured.');
+
+it('does not need a default recipient when the price has its own', function (): void {
+    config()->set('x402.recipient');
+
+    $offer = resolve(ChallengeFactory::class)->build(new X402Price('0.01', payTo: '0x00000000000000000000000000000000000000aa'), 'mcp://tool/test', 'Test');
+
+    expect($offer->payTo)->toBe('0x00000000000000000000000000000000000000aa');
+});
