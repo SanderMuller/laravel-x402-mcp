@@ -1,6 +1,6 @@
 {
     "name": "sandermuller/laravel-x402-mcp",
-    "description": "Bridge between laravel/mcp and laravel-x402 \u2014 gate MCP tools behind x402 stablecoin payments.",
+    "description": "Bridge between laravel/mcp and laravel-x402 — gate MCP tools behind x402 stablecoin payments.",
     "type": "library",
     "license": "MIT",
     "keywords": [
@@ -41,18 +41,13 @@
         "pestphp/pest-plugin-laravel": "^5.0",
         "pestphp/pest-plugin-phpstan": "^5.0",
         "pestphp/pest-plugin-rector": "^5.0",
-        "phpstan/extension-installer": "^1.4",
-        "phpstan/phpstan-deprecation-rules": "^2.0",
         "phpstan/phpstan-phpunit": "^2.0",
-        "phpstan/phpstan-strict-rules": "^2.0",
         "rector/rector": "^2.9",
         "sandermuller/boost-skills": "^2.27.0",
         "sandermuller/package-boost-laravel": "^1.0",
+        "sandermuller/phpstan-preset": "^2.4",
         "sandermuller/rector-preset": "^2.9",
-        "spaze/phpstan-disallowed-calls": "^4.13",
-        "symplify/phpstan-rules": "^14.19",
-        "tomasvotruba/cognitive-complexity": "^1.2",
-        "tomasvotruba/type-coverage": "^2.3"
+        "symplify/phpstan-rules": "^14.19"
     },
     "autoload": {
         "psr-4": {
